@@ -1,0 +1,10 @@
+return {
+    _all = {
+        lua = "luajit",
+        lpath = "literal.koplugin/?.lua;spec/support/?.lua",
+    },
+    default = {
+        ROOT = { "spec" },
+        pattern = "_spec",
+    },
+}

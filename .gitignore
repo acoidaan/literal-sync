@@ -1,0 +1,17 @@
+# Build output
+dist/
+
+# Python
+__pycache__/
+*.pyc
+
+# Never commit local data or reports
+literal-api-report*.txt
+*.sdr/
+literal_sync*.lua
+
+# Editors
+.vscode/
+.idea/
+*.swp
+.DS_Store
