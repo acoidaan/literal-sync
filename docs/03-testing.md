@@ -60,7 +60,4 @@ Done by the user:
 | 0.1.0 | Sign in, account status, sign out, sign in again |
 | 0.2.0 | Link by ISBN (after setting it in Calibre), pending list, linked books |
 | 0.3.0 | Sync this book: the existing moment was adopted, not duplicated |
-
-**Not yet checked on the device (1.0.0):** Literal Sync as first item of
-*Tools*, *Sync when Wi-Fi connects*, the background notification, a sync with
-more than a handful of highlights, and *Sync all books* with several books.
+| 1.0.0 | First item of Tools, Sync when Wi-Fi connects with background notification |
