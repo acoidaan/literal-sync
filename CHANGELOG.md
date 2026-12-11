@@ -8,6 +8,9 @@ All notable changes. Versions follow [Semantic Versioning](https://semver.org/).
 - After changing a book's edition (*This book: … → choose another*), its
   progress and status are sent to the new edition at the next sync. They
   were only sent once the progress grew again.
+- The edition list shows every search result (up to 20, in pages) instead
+  of the best 8: editions without an ISBN were ranked last and could not
+  be chosen.
 
 ## [1.1.3] - 2026-12-11
 
