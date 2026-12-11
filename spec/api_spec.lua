@@ -94,6 +94,20 @@ describe("literal.api", function()
             assert.is_true(Api.isAmbiguous(err))
         end)
 
+        it("treats a 400 with GraphQL errors as a GraphQL error", function()
+            -- Literal's real answer to an invalid enum value (2026-12-11).
+            local api = newApi({ { 400, { errors = { {
+                message = 'Variable "$unit" got invalid value "Percentage"; '
+                    .. 'Value "Percentage" does not exist in '
+                    .. '"ReadingProgressUnit" enum.',
+                extensions = { code = "BAD_USER_INPUT" } } } } } })
+            local _, err = api:updateReadingProgress{ book_id = "b",
+                unit = "Percentage", progress = 5, capacity = 100 }
+            assert.equal(Api.ERR_GRAPHQL, err.kind)
+            assert.is_true(Api.isUnitError(err))
+            assert.is_false(Api.isAmbiguous(err))
+        end)
+
         it("reports other 4xx as HTTP errors", function()
             local api = newApi({ { 400, "bad request" } })
             local _, err = api:searchBooks("x")

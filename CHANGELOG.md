@@ -2,6 +2,23 @@
 
 All notable changes. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-12-11
+
+### Fixed
+- A started book with no progress on Literal yet stopped the whole sync
+  with "The connection was interrupted", and was not marked as *Reading*.
+  The plugin asked Literal's schema for the percentage unit, which Literal
+  refuses (introspection disabled, HTTP 400), and took the refusal for a
+  network error. It now sends `Percent` directly (checked against
+  Literal's own validation), and a GraphQL error with HTTP 400 is no
+  longer treated as a connection problem.
+
+### Changed
+- When Literal is further than the device (for example a page set on the
+  website), the report, *Sync now*, *Sync this book* and *Reading progress*
+  say that it was kept and that *Reset reading progress* lowers it, instead
+  of only "up to date".
+
 ## [1.1.0] - 2026-12-10
 
 ### Added

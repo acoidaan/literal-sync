@@ -40,7 +40,7 @@ local Sync = require("literal/sync")
 local Ui = require("literal/ui")
 local transport = require("literal/transport")
 
-local VERSION = "1.1.0"
+local VERSION = "1.1.1"
 local MENU_ID = "literal_sync"
 local AUTH_FILE = "literal_sync_auth.lua"
 local LEDGER_FILE = "literal_sync_ledger.lua"
@@ -584,6 +584,9 @@ function LiteralSync:showReadingDetails()
         table.insert(lines, "")
         table.insert(lines, T(_("On Literal: %1 % · %2"),
             percent(sent.fraction), formatDateTime(sent.at or os.time())))
+        if sent.ahead and sent.fraction > (record.max or 0) then
+            table.insert(lines, _("Literal is further than this device, so it is not lowered. Use Reset reading progress to replace it with your position here."))
+        end
     end
     if record.reset_pending then
         table.insert(lines, "")
@@ -794,7 +797,8 @@ local function newReport()
         highlights = { uploaded = 0, already = 0, pending = 0, failed = 0,
                        not_linked = 0 },
         reading = { progress_updated = 0, status_updated = 0, finished = {},
-                    failed = 0, no_scale = 0, considered = 0 },
+                    failed = 0, no_scale = 0, kept_ahead = 0,
+                    considered = 0 },
         to_choose = 0,
     }
 end
@@ -843,6 +847,10 @@ function LiteralSync:formatReport(report)
     if r.no_scale > 0 then
         table.insert(notes, T(_("Progress not sent for %1 book(s): Literal has no page count for that edition."),
                               r.no_scale))
+    end
+    if (r.kept_ahead or 0) > 0 then
+        table.insert(notes, T(_("Literal is further than this device for %1 book(s), so it was not lowered. To lower it, open the book and use Reset reading progress."),
+                              r.kept_ahead))
     end
     if self.auth:getState() == Auth.STATE_EXPIRING then
         table.insert(notes, T(_("Your Literal session expires on %1. Sign in again soon."),
@@ -962,6 +970,15 @@ local function collectWork(state, snapshot, scope)
     end
     return work
 end
+
+--- True when Literal was left further than this device for that record.
+local function literalAhead(record)
+    local sent = record and record.sent
+    return sent ~= nil and sent.ahead == true
+        and (sent.fraction or 0) > (record.max or 0)
+end
+
+local AHEAD_HINT = _("Literal is further than this device, so it is not lowered. To lower it, open the book and use Reset reading progress.")
 
 local function hasWork(work)
     return #work.highlight_books > 0 or #work.reading_entries > 0
@@ -1245,7 +1262,11 @@ function LiteralSync:syncCurrentBook()
                              { key = info.key, record = record, link = link })
             end
             if not hasWork(work) then
-                Ui.info(_("This book is up to date on Literal."))
+                local message = _("This book is up to date on Literal.")
+                if literalAhead(record) then
+                    message = message .. "\n\n" .. AHEAD_HINT
+                end
+                Ui.info(message)
                 return
             end
             self:runSync(work)
@@ -1271,6 +1292,17 @@ function LiteralSync:syncNow()
     idle()
     if not hasWork(work) then
         local message = _("Everything is up to date on Literal.")
+        local ahead = 0
+        for __, item in ipairs(self.ledger:readingRecords()) do
+            if item.record.active and literalAhead(item.record) then
+                ahead = ahead + 1
+            end
+        end
+        if ahead > 0 then
+            message = message .. "\n\n"
+                .. T(_("Literal is further than this device for %1 book(s), so it was not lowered. To lower it, open the book and use Reset reading progress."),
+                     ahead)
+        end
         if not_linked > 0 then
             message = message .. "\n\n"
                 .. T(_("Books not linked yet: %1. Open each one and use Link this book."),

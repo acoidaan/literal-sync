@@ -172,25 +172,43 @@ describe("literal.reading_sync", function()
         assert.is_nil(e.record.reset_pending)
     end)
 
-    it("discovers the percent unit once and remembers it", function()
+    it("sends Percent without asking the schema, and remembers it",
+       function()
         local engine, t, __, units = setup({
             progresses({}), states({ [BOOK] = "IS_READING" }),
-            { 200, { data = { __type = { enumValues = {
-                { name = "Page" }, { name = "Percent" } } } } } },
             updated(40),
         })
-        engine:run({ entry(0.4) })
+        local report = engine:run({ entry(0.4) })
+        assert.is_nil(report.stopped)
+        assert.equal(3, #t.requests)
         assert.equal("Percent", units())
+        assert.same({ bookId = BOOK, unit = "Percent", capacity = 100,
+                      progress = 40 }, t.requests[3].body.variables)
+    end)
+
+    it("a new book becomes Reading even before any progress exists",
+       function()
+        local engine, t = setup({
+            progresses({}), states({}),
+            { 200, { data = { updateReadingState = { id = "s" } } } },
+            updated(12),
+        })
+        local report = engine:run({ entry(0.12) })
+        assert.is_nil(report.stopped)
+        assert.equal("IS_READING", t.requests[3].body.variables.readingStatus)
         assert.equal("Percent", t.requests[4].body.variables.unit)
+        assert.equal(1, report.status_updated)
+        assert.equal(1, report.progress_updated)
     end)
 
     it("falls back to the edition's pages when percent is rejected",
        function()
         local engine, t, ledger, units = setup({
             progresses({}), states({ [BOOK] = "IS_READING" }),
-            graphqlError("introspection is disabled"),
-            graphqlError('Variable "$unit" got invalid value "Percent"; '
-                .. 'Value "Percent" does not exist in "ReadingProgressUnit" enum.'),
+            { 400, { errors = { { message = 'Variable "$unit" got invalid '
+                .. 'value "Percent"; Value "Percent" does not exist in '
+                .. '"ReadingProgressUnit" enum.',
+                extensions = { code = "BAD_USER_INPUT" } } } } },
             { 200, { data = { book = { id = BOOK, pageCount = 416 } } } },
             updated(208),
         })
@@ -198,7 +216,7 @@ describe("literal.reading_sync", function()
         engine:run({ e })
         assert.is_false(units())
         assert.same({ bookId = BOOK, unit = "Page", capacity = 416,
-                      progress = 208 }, t.requests[6].body.variables)
+                      progress = 208 }, t.requests[5].body.variables)
         assert.equal(416, e.link.page_count)
         assert.equal(0, e.record.failures or 0)
         assert.is_true(ledger.store.flushes > 0)

@@ -60,33 +60,19 @@ local function stops(err)
     return err.kind ~= Api.ERR_GRAPHQL
 end
 
---- Percent unit: remembered value, else introspection, else a first try.
+--- Percent unit: the remembered value, else "Percent" (accepted by the
+-- server's validation). Until a progress has been sent with it, a rejection
+-- falls back to pages and is remembered.
 -- @treturn string|nil unit, bool tentative
 function ReadingSync:_percentUnit()
     local known = self.units.get()
     if known == false then
         return nil, false
     end
-    if known then
+    if type(known) == "string" then
         return known, false
     end
-    local values, err = self.api:progressUnits()
-    if err and stops(err) then
-        return nil, false, err
-    end
-    if values then
-        for __, value in ipairs(values) do
-            if value:lower():find("^percent") then
-                self.units.set(value)
-                return value, false
-            end
-        end
-        self.units.set(false)
-        return nil, false
-    end
-    -- Introspection closed: try the natural name once; a rejection is a
-    -- validation error, applied to nothing, and is remembered.
-    return "Percent", true
+    return Api.UNIT_PERCENT, true
 end
 
 function ReadingSync:_pageCount(link)
@@ -111,6 +97,8 @@ function ReadingSync:_remember(entry, plan, wanted_fraction, wanted_status)
         fraction = plan.observed.fraction or wanted_fraction,
         status = wanted_status,
         remote_status = plan.observed.status,
+        -- Literal was further than this device and was left as it is.
+        ahead = plan.reason == "remote_ahead" or nil,
         at = self.now(),
     }
     record.reset_pending = nil
@@ -210,6 +198,8 @@ function ReadingSync:_syncOne(entry, ctx, report)
     end
     if plan.reason == "no_scale" then
         report.no_scale = report.no_scale + 1
+    elseif plan.reason == "remote_ahead" then
+        report.kept_ahead = report.kept_ahead + 1
     end
     self:_remember(entry, plan, wanted_fraction, wanted_status)
     self.ledger:flush()
@@ -220,11 +210,12 @@ end
 @tparam table entries `{ { key, record, link } }`; entries without link
   are ignored (they are linked by the caller first).
 @treturn table report `{ progress_updated, status_updated, finished,
-  failed, no_scale, considered, stopped, error }`
+  failed, no_scale, kept_ahead, considered, stopped, error }`
 ]]
 function ReadingSync:run(entries)
     local report = { progress_updated = 0, status_updated = 0, finished = {},
-                     failed = 0, no_scale = 0, considered = 0 }
+                     failed = 0, no_scale = 0, kept_ahead = 0,
+                     considered = 0 }
     local todo = {}
     for __, entry in ipairs(entries) do
         if entry.link and Reading.needsSync(entry.record, self.opts) then

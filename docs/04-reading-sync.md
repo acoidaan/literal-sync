@@ -9,7 +9,11 @@
 | `myReadingStates { id status bookId }` | raycast/extensions (Literal extension) and Rabrg/personal-website |
 | `updateReadingState(bookId, readingStatus: ReadingStatus!)` | Same two clients. Values: `WANTS_TO_READ`, `IS_READING`, `FINISHED`, `DROPPED`, `NONE` |
 | `Book.pageCount` | Same two clients; queried separately so a failure never affects linking |
-| `__type(name: "ReadingProgressUnit")` | Standard GraphQL introspection, used once to look for a percentage unit; may be disabled |
+| `ReadingProgressUnit` value `Percent` | Checked on 2026-12-11 against Literal's own validation: `Percent` and `Page` pass; other spellings are rejected with "Did you mean the enum value Percent?". Introspection is disabled (HTTP 400), so it is not used |
+
+Every query and mutation above was also sent without a session on
+2026-12-11: all pass Literal's validation and stop at "Unauthenticated
+user", so every field and argument used exists.
 
 Literal's official documentation was not reachable (literal.club/developers
 answers 403, pages.literal.club/api 522), so these sources are the evidence.
@@ -37,9 +41,9 @@ answers 403, pages.literal.club/api 522), so these sources are the evidence.
 1. Literal already has an active progress record → its own unit and
    capacity (for example `Page`, 416 for the Reverté 2020 edition).
    381/416 on Literal and 92 % in KOReader give page 383.
-2. No record → a percentage unit, if Literal has one (found by
-   introspection, or by one attempt with `Percent`; a rejection is a
-   validation error, applied to nothing, and is remembered).
+2. No record → `Percent` (capacity 100). Should Literal ever reject it,
+   the rejection is a validation error, applied to nothing; it is
+   remembered and pages are used from then on.
 3. Otherwise → `Page` with the linked edition's `pageCount`.
 4. None → progress is not sent for that book (status still is) and the
    report says so.

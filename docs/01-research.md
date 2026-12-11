@@ -8,7 +8,7 @@ Date: 2026-12-10. Status: complete, pending validation against the live API.
 |---|---|---|
 | `literal.club/developers` | **HTTP 403** to automated clients | none |
 | `pages.literal.club/api/` (official docs) | **HTTP 522** (server down at the time of consultation) | none; retry later |
-| Direct probing of the GraphQL endpoint (introspection) | Not performed: blocked by this session's policy | none |
+| Direct probing of the GraphQL endpoint (introspection) | Disabled on Literal (HTTP 400, checked 2026-12-11); fields were checked instead by sending each query without a session (see 04-reading-sync.md) | none |
 | `eddsteel/literal-quotes` (Kotlin, uploads quotes) | read | `login`, `book(where:{isbn13})`, `createMoment`, `momentsByHandleAndBookId` |
 | `raycast/extensions` › `extensions/literal` (TS, Raycast store) | read | `login` with `profile { handle }`, `Authorization: Bearer` header |
 | `Rabrg/personal-website` `app/lib/literal.tsx` | read | full `createMoment` signature and the `Moment` type |
