@@ -35,8 +35,10 @@ local Api = {
     STATUS_FINISHED = "FINISHED",
     STATUS_DROPPED = "DROPPED",
     STATUS_NONE = "NONE",
-    -- ReadingProgressUnit value seen in the web app.
+    -- ReadingProgressUnit values: "Page" seen in the web app; "Percent"
+    -- accepted by the server's validation (checked 2026-12-11).
     UNIT_PAGE = "Page",
+    UNIT_PERCENT = "Percent",
     USER_AGENT = "literal.koplugin",
     -- Minimum seconds between two requests (conservative; limits unknown).
     PACING_SECONDS = 1,
@@ -125,12 +127,6 @@ mutation updateReadingState($bookId: String!, $readingStatus: ReadingStatus!) {
   updateReadingState(bookId: $bookId, readingStatus: $readingStatus) {
     id status bookId
   }
-}]]
-
--- Standard GraphQL introspection; Literal may have it disabled.
-local QUERY_PROGRESS_UNITS = [[
-query progressUnits {
-  __type(name: "ReadingProgressUnit") { enumValues { name } }
 }]]
 
 local QUERY_CREATE_MOMENT = [[
@@ -257,7 +253,10 @@ function Api:request(query, variables, opts)
         if isAuthMessage(message) then
             return nil, makeError(Api.ERR_AUTH, message, status)
         end
-        if status == 200 then
+        -- 200: an error while executing. 400: the request was rejected by
+        -- validation (unknown field, invalid enum value) before anything
+        -- ran. Neither is a connection problem.
+        if status == 200 or status == 400 then
             return nil, makeError(Api.ERR_GRAPHQL, message, status)
         end
     end
@@ -447,25 +446,6 @@ function Api:updateReadingState(book_id, status)
             "updateReadingState: unexpected response")
     end
     return data.updateReadingState
-end
-
---- Values of ReadingProgressUnit, or nil when introspection is closed.
-function Api:progressUnits()
-    local data, err = self:request(QUERY_PROGRESS_UNITS, {})
-    if not data then
-        return nil, err
-    end
-    local enum = type(data.__type) == "table" and data.__type or nil
-    if not enum or type(enum.enumValues) ~= "table" then
-        return nil
-    end
-    local values = {}
-    for _, value in ipairs(enum.enumValues) do
-        if type(value) == "table" and type(value.name) == "string" then
-            table.insert(values, value.name)
-        end
-    end
-    return values
 end
 
 return Api

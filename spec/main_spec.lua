@@ -810,17 +810,15 @@ describe("main.lua (simulated KOReader)", function()
             env.connected = true
             env.transport = Fakes.transport({
                 progresses({}), states("IS_READING"),
-                { 200, { data = { __type = { enumValues = {
-                    { name = "Page" }, { name = "Percent" } } } } } },
                 updated(50),
             })
             plugin:onNetworkConnected()
             plugin:onNetworkConnected() -- flapping: one sync only
             runTimers()
-            assert.equal(4, #env.transport.requests)
+            assert.equal(3, #env.transport.requests)
             assert.same({ bookId = DIARIO.id, unit = "Percent",
                           capacity = 100, progress = 50 },
-                        env.transport.requests[4].body.variables)
+                        env.transport.requests[3].body.variables)
         end)
 
         it("never lowers Literal's progress", function()
@@ -831,6 +829,16 @@ describe("main.lua (simulated KOReader)", function()
             plugin:onCloseDocument()
             runTimers()
             assert.equal(2, #env.transport.requests)
+            local record = reading()
+            assert.is_true(record.sent.ahead)
+
+            -- Sync now says why nothing changed, instead of only "up to date".
+            env.transport = Fakes.transport({})
+            plugin:syncNow()
+            local text = lastShown(env, "info").text
+            assert.truthy(text:find("up to date", 1, true))
+            assert.truthy(text:find("Reset reading progress", 1, true))
+            assert.equal(0, #env.transport.requests)
         end)
 
         it("does not mark books as started just for opening them", function()
