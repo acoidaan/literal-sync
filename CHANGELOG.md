@@ -2,6 +2,13 @@
 
 All notable changes. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.4] - 2026-12-11
+
+### Fixed
+- After changing a book's edition (*This book: … → choose another*), its
+  progress and status are sent to the new edition at the next sync. They
+  were only sent once the progress grew again.
+
 ## [1.1.3] - 2026-12-11
 
 ### Fixed

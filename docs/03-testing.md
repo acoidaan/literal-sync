@@ -97,4 +97,5 @@ LuaJIT bytecode compile of every file. 0 warnings, 0 errors.
 | 1.1.0 | Installed over SSH with `literal-sync-kindle.sh`. Found: a book with no progress on Literal stopped with "The connection was interrupted" (fixed in 1.1.1); Literal ahead of the device was reported as "up to date" (clarified in 1.1.1) |
 | 1.1.1 | Installed over SSH. The new book still showed "Synchronization stopped"; the cause was not visible on the device, so 1.1.2 shows and logs Literal's answer |
 | 1.1.2 | The report showed the cause: `readingProgresses · graphql · HTTP 200: Cannot read properties of null (reading 'profile')` for *1984*, a book with no progress on Literal (fixed in 1.1.3) |
-| 1.1.3 | **Not yet tested on the device** |
+| 1.1.3 | *1984* got its first progress (4 %) and *Currently reading* on Literal, but on an automatically chosen edition; changing it did not resend the progress (fixed in 1.1.4) |
+| 1.1.4 | **Not yet tested on the device** |
