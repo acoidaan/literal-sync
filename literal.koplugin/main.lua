@@ -40,7 +40,7 @@ local Sync = require("literal/sync")
 local Ui = require("literal/ui")
 local transport = require("literal/transport")
 
-local VERSION = "1.1.2"
+local VERSION = "1.1.3"
 local MENU_ID = "literal_sync"
 local AUTH_FILE = "literal_sync_auth.lua"
 local LEDGER_FILE = "literal_sync_ledger.lua"

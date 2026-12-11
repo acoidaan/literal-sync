@@ -37,9 +37,9 @@ Use this method when the files are attached to a GitHub release. Replace
 
 ```sh
 mkdir -p /mnt/us/literal-sync-install && cd /mnt/us/literal-sync-install
-U=https://github.com/OWNER/REPO/releases/download/v1.1.2
-curl -fL -o literal-sync-kindle.sh "$U/literal-sync-kindle.sh" && curl -fL -o SHA256SUMS "$U/SHA256SUMS" && curl -fL -o literal.koplugin-1.1.2.tar.gz "$U/literal.koplugin-1.1.2.tar.gz"
-sh literal-sync-kindle.sh install literal.koplugin-1.1.2.tar.gz
+U=https://github.com/OWNER/REPO/releases/download/v1.1.3
+curl -fL -o literal-sync-kindle.sh "$U/literal-sync-kindle.sh" && curl -fL -o SHA256SUMS "$U/SHA256SUMS" && curl -fL -o literal.koplugin-1.1.3.tar.gz "$U/literal.koplugin-1.1.3.tar.gz"
+sh literal-sync-kindle.sh install literal.koplugin-1.1.3.tar.gz
 ```
 
 ## Method B: paste, with no download on the Kindle

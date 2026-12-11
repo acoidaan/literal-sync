@@ -127,6 +127,54 @@ function ReadingSync:_fail(entry, err)
     record.last_error = Api.describe(err)
 end
 
+local function addProgresses(remote, list)
+    for __, item in ipairs(list) do
+        if type(item) == "table" and item.bookId and not item.completed then
+            remote[item.bookId] = remote[item.bookId] or item
+        end
+    end
+end
+
+--[[--
+Literal's active progress records for the books of the run, in batches.
+
+Literal's server fails the whole request when one of the books has no
+progress record yet (Api.isNoProgressError). Then each book of that batch
+is asked alone: the same failure for a single book means it has no record.
+@treturn table remote bookId → record
+@treturn table unknown bookId → error, for books Literal could not answer
+@treturn table|nil error of the whole request
+]]
+function ReadingSync:_readProgresses(todo)
+    local remote, unknown = {}, {}
+    for first = 1, #todo, ReadingSync.BATCH do
+        local ids = {}
+        for i = first, math.min(first + ReadingSync.BATCH - 1, #todo) do
+            table.insert(ids, todo[i].link.literal_id)
+        end
+        local list, err = self.api:readingProgresses(ids, true)
+        if list then
+            addProgresses(remote, list)
+        elseif Api.isNoProgressError(err) then
+            for __, id in ipairs(ids) do
+                local one, one_err = self.api:readingProgresses({ id }, true)
+                if one then
+                    addProgresses(remote, one)
+                elseif Api.isNoProgressError(one_err) then
+                    remote[id] = nil -- no progress on Literal yet
+                elseif stopsRun(one_err) then
+                    return nil, nil, one_err
+                else
+                    unknown[id] = one_err
+                end
+            end
+        else
+            return nil, nil, err
+        end
+    end
+    return remote, unknown
+end
+
 -- Literal refused a request every book needs (without the remote state,
 -- nothing is sent: a value on Literal could be lowered by mistake).
 function ReadingSync:_failAll(todo, err, report)
@@ -269,25 +317,12 @@ function ReadingSync:run(entries)
         return report
     end
 
-    local remote = {}
-    for first = 1, #todo, ReadingSync.BATCH do
-        local ids = {}
-        for i = first, math.min(first + ReadingSync.BATCH - 1, #todo) do
-            table.insert(ids, todo[i].link.literal_id)
+    local remote, unknown, read_err = self:_readProgresses(todo)
+    if read_err then
+        if stopsRun(read_err) then
+            return stop(read_err)
         end
-        local list, err = self.api:readingProgresses(ids, true)
-        if not list then
-            if stopsRun(err) then
-                return stop(err)
-            end
-            return self:_failAll(todo, err, report)
-        end
-        for __, item in ipairs(list) do
-            if type(item) == "table" and item.bookId
-                    and not item.completed then
-                remote[item.bookId] = remote[item.bookId] or item
-            end
-        end
+        return self:_failAll(todo, read_err, report)
     end
 
     local states = {}
@@ -308,6 +343,15 @@ function ReadingSync:run(entries)
             return report
         end
         local book_id = entry.link.literal_id
+        if unknown[book_id] then
+            -- Literal could not say what it has for this book: nothing is
+            -- sent (a value on Literal could be lowered by mistake).
+            self:_fail(entry, unknown[book_id])
+            report.failed = report.failed + 1
+            report.error = unknown[book_id]
+            self.ledger:flush()
+            goto continue
+        end
         local err = self:_syncOne(entry, {
             opts = self.opts,
             remote = remote[book_id],
@@ -317,6 +361,7 @@ function ReadingSync:run(entries)
             self.ledger:flush()
             return stop(err)
         end
+        ::continue::
     end
     return report
 end
