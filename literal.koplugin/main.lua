@@ -40,7 +40,7 @@ local Sync = require("literal/sync")
 local Ui = require("literal/ui")
 local transport = require("literal/transport")
 
-local VERSION = "1.1.3"
+local VERSION = "1.1.4"
 local MENU_ID = "literal_sync"
 local AUTH_FILE = "literal_sync_auth.lua"
 local LEDGER_FILE = "literal_sync_ledger.lua"
@@ -709,6 +709,8 @@ function LiteralSync:resolveBook(info, ignore_link, on_done)
         idle = Ui.busy(_("Looking up the book on Literal…"))
     end
     busy()
+    local old_link = self.ledger:getLink(info.key)
+    local old_id = old_link and old_link.literal_id
     Books.resolve{
         api = self.api,
         ledger = self.ledger,
@@ -736,6 +738,15 @@ function LiteralSync:resolveBook(info, ignore_link, on_done)
                 local record = self.ledger:getReading(info.key)
                 if record and record.needs_choice then
                     record.needs_choice = nil
+                    self.ledger:flush()
+                end
+                if record and old_id and old_id ~= link.literal_id then
+                    -- Another edition: what was sent went to the old one.
+                    -- Progress and status are sent again to the new one.
+                    record.sent = nil
+                    record.failures = nil
+                    record.failed_signature = nil
+                    record.last_error = nil
                     self.ledger:flush()
                 end
                 if on_done then
