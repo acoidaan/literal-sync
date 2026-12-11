@@ -101,6 +101,7 @@ same value again: no duplicates are possible, unlike highlights.
 | 429 | Run stops |
 | 5xx on the requests made once per run (all progress records, all shelf states) | Run stops |
 | Any other answer about one book: GraphQL error (HTTP 200 or 400), other HTTP status, unexpected body, 5xx on that book's update, failed lookup while linking | Only that book fails (the others go on) and is retried; after 3 failures with the same values, it waits until the values change. A failed lookup while linking is retried the next day |
+| `readingProgresses` fails with "Cannot read properties of null (reading 'profile')" | Literal's answer when a book has no progress record yet (seen 2026-12-11; a book with a record is answered normally). Each book of the batch is then asked alone; the same answer for one book means "no record", and its first progress is sent in percent |
 | GraphQL error on the requests made once per run | Every book of the run fails (nothing is sent without knowing Literal's state, so nothing can be lowered by mistake); retried as above |
 | Unit `Percent` rejected | Remembered; pages of the edition are used instead. Any other refusal of the first percent progress tries pages once, without remembering |
 

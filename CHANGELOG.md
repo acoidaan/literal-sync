@@ -2,6 +2,18 @@
 
 All notable changes. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.3] - 2026-12-11
+
+### Fixed
+- Books with no reading progress on Literal yet never got one: Literal's
+  server fails the progress query for such a book ("Cannot read
+  properties of null (reading 'profile')", seen on the device thanks to
+  1.1.2's details) instead of returning an empty list, and the whole
+  batch failed with it. Now, when that happens, each book is asked alone:
+  the same answer for a single book means it has no progress yet, and its
+  first progress is sent in percent. Books that have a record keep their
+  own scale; a book Literal cannot answer for gets nothing sent.
+
 ## [1.1.2] - 2026-12-11
 
 ### Fixed

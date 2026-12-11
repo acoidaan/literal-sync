@@ -1024,6 +1024,26 @@ describe("main.lua (simulated KOReader)", function()
             assert.truthy(reading().link_error)
         end)
 
+        it("syncs a book that has no progress on Literal yet (1984 case)",
+           function()
+            open(files())
+            readTo(30)
+            local no_progress = { 200, { data = Fakes.json.null, errors = { {
+                message = "Cannot read properties of null (reading 'profile')",
+                path = { "readingProgresses" } } } } }
+            env.transport = Fakes.transport({
+                no_progress, no_progress, states("IS_READING"), updated(30),
+            })
+            findItem(menu.sub_item_table, "Sync now").callback()
+            local text = lastShown(env, "info").text
+            assert.truthy(text:find("Synchronization complete", 1, true))
+            assert.truthy(text:find("Reading progress updated: 1", 1, true))
+            assert.falsy(text:find("Details", 1, true))
+            assert.same({ bookId = DIARIO.id, unit = "Percent",
+                          capacity = 100, progress = 30 },
+                        env.transport.requests[4].body.variables)
+        end)
+
         it("shows Literal's answer when progress is refused", function()
             open(files())
             readTo(60)

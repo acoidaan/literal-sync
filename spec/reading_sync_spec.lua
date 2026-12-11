@@ -201,6 +201,74 @@ describe("literal.reading_sync", function()
         assert.equal(1, report.progress_updated)
     end)
 
+    -- Literal's real answer (2026-12-11) when a book has no progress yet.
+    local NO_PROGRESS = "Cannot read properties of null (reading 'profile')"
+
+    it("a book with no progress on Literal gets its first one", function()
+        local engine, t = setup({
+            graphqlError(NO_PROGRESS),            -- the batch
+            graphqlError(NO_PROGRESS),            -- the book alone
+            states({ [BOOK] = "IS_READING" }),
+            updated(3),
+        }, "Percent")
+        local e = entry(0.03)
+        local report = engine:run({ e })
+        assert.is_nil(report.stopped)
+        assert.equal(0, report.failed)
+        assert.equal(1, report.progress_updated)
+        assert.same({ bookId = BOOK, unit = "Percent", capacity = 100,
+                      progress = 3 }, t.requests[4].body.variables)
+        assert.is_nil(e.record.last_error)
+    end)
+
+    it("asks each book alone when the batch fails, keeping records",
+       function()
+        local other = { literal_id = "other", isbn13 = "9780000000002" }
+        local engine, t = setup({
+            graphqlError(NO_PROGRESS),
+            progresses({ PAGE_RECORD }),          -- BOOK alone: has a record
+            graphqlError(NO_PROGRESS),            -- other alone: none
+            states({ [BOOK] = "IS_READING", other = "IS_READING" }),
+            updated(395),
+            updated(30),
+        }, "Percent")
+        local a, b = entry(0.95), entry(0.3, nil, other)
+        b.key = "b2"
+        local report = engine:run({ a, b })
+        assert.is_nil(report.stopped)
+        assert.equal(2, report.progress_updated)
+        assert.same({ BOOK }, t.requests[2].body.variables.bookIds)
+        assert.same({ "other" }, t.requests[3].body.variables.bookIds)
+        -- The existing record keeps its own scale and id.
+        assert.same({ bookId = BOOK, unit = "Page", capacity = 416,
+                      progress = 395, readingProgressId = "rp1" },
+                    t.requests[5].body.variables)
+        assert.equal("Percent", t.requests[6].body.variables.unit)
+    end)
+
+    it("does not guess when Literal cannot answer for one book", function()
+        local other = { literal_id = "other", isbn13 = "9780000000002" }
+        local engine, t = setup({
+            graphqlError(NO_PROGRESS),
+            graphqlError("Something else went wrong"), -- BOOK alone
+            graphqlError(NO_PROGRESS),                 -- other alone
+            states({}),
+            stateSet("IS_READING"),
+            updated(30),
+        }, "Percent")
+        local a, b = entry(0.5), entry(0.3, nil, other)
+        b.key = "b2"
+        local report = engine:run({ a, b })
+        assert.is_nil(report.stopped)
+        assert.equal(1, report.failed)
+        assert.equal(1, report.progress_updated)
+        assert.truthy(a.record.last_error:find("Something else", 1, true))
+        for __, r in ipairs(t.requests) do
+            local v = r.body.variables
+            assert.is_not.equal(BOOK, v.bookId) -- nothing sent for BOOK
+        end
+    end)
+
     it("a refused shelf-state query fails the books, without stopping",
        function()
         local engine, t, ledger = setup({

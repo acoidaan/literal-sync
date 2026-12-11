@@ -426,6 +426,16 @@ function Api.isUnitError(err)
         or message:find("$unit", 1, true) ~= nil
 end
 
+--- True for Literal's answer to readingProgresses for a book that has no
+-- progress record yet: its server fails with a JavaScript TypeError
+-- ("Cannot read properties of null (reading 'profile')", seen 2026-12-11)
+-- instead of returning an empty list.
+function Api.isNoProgressError(err)
+    return err ~= nil and err.kind == Api.ERR_GRAPHQL
+        and tostring(err.message or ""):find("Cannot read properties of null",
+                                             1, true) ~= nil
+end
+
 --- Progress records for several books in one request.
 -- @treturn table|nil array of `{ id, bookId, progress, capacity, unit, completed }`
 function Api:readingProgresses(book_ids, active)
