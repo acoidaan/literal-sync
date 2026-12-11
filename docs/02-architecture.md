@@ -44,8 +44,9 @@ Everything lives in `DataStorage:getSettingsDir()` (`/mnt/us/koreader/settings/`
 | File | Contents |
 |---|---|
 | `literal_sync_auth.lua` | `token`, `handle`, `expires_at`. **Never the password.** |
-| `literal_sync.lua` | preferences: `export_notes` (off), `auto_sync_on_wifi` (off), `last_sync={time, counters, automatic}`, `last_auto_sync` (epoch) |
-| `literal_sync_ledger.lua` | `books` (links) and `highlights` (sync state) |
+| `literal_sync.lua` | preferences: `export_notes` (off), the reading options of 1.1 (see docs/04-reading-sync.md §8), `last_sync={time, counters, automatic}` |
+| `literal_sync_ledger.lua` | `books` (links), `highlights` (sync state), `reading` (progress and status, since 1.1) and `schema` |
+| `literal_sync_ledger.v1.bak.lua` | copy of the 1.0 ledger, written once by the 1.1 migration |
 
 ```lua
 books = {

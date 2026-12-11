@@ -53,6 +53,15 @@ local function installKoreaderStubs(env)
             cb()
         end,
         isConnected = function() return env.connected ~= false end,
+        -- KOReader's own Wi-Fi handling (prompt / turn on / turn off).
+        beforeWifiAction = function(_, cb)
+            env.wifi_before = env.wifi_before + 1
+            env.connected = true
+            if cb then cb() end
+        end,
+        afterWifiAction = function()
+            env.wifi_after = env.wifi_after + 1
+        end,
     })
     -- Timers are queued; tests run them explicitly with runTimers().
     stub("ui/uimanager", {
@@ -164,14 +173,16 @@ describe("main.lua (simulated KOReader)", function()
         env = { logs = {}, files = files or {}, shown = {}, closed = {},
                 online_calls = 0, transport = Fakes.transport({}),
                 history = {}, sidecars = {}, progress = {}, actions = {},
-                timers = {}, notifications = {},
+                timers = {}, notifications = {}, wifi_before = 0,
+                wifi_after = 0, page = 10, pages = 100,
                 reader_order = { tools = { "read_timer", "calibre" } },
                 filemanager_order = { tools = { "calibre" } } }
         installKoreaderStubs(env)
         for _, m in ipairs({ "main", "literal/api", "literal/auth",
                 "literal/books", "literal/ledger", "literal/ui",
                 "literal/annotations", "literal/text", "literal/sync",
-                "literal/background" }) do
+                "literal/background", "literal/reading",
+                "literal/reading_sync" }) do
             package.loaded[m] = nil
         end
         local LiteralSync = require("main")
@@ -183,14 +194,21 @@ describe("main.lua (simulated KOReader)", function()
         menu = items.literal_sync
     end
 
-    local function readerUi(identifiers, annotations)
+    -- Simulated ReaderUI: screen pages env.page of env.pages.
+    local function readerUi(identifiers, annotations, status)
         return {
-            document = { file = "/mnt/us/Books/Diario.epub" },
+            document = {
+                file = "/mnt/us/Books/Diario.epub",
+                getPageCount = function() return env.pages end,
+                hasHiddenFlows = function() return false end,
+            },
+            getCurrentPage = function() return env.page end,
             doc_settings = Fakes.store{
                 partial_md5_checksum = "a218",
                 doc_props = { title = "Diario para estoicos",
                     authors = "Ryan Holiday\nStephen Hanselman",
                     identifiers = identifiers },
+                summary = status and { status = status } or nil,
             },
             annotation = { annotations = annotations or {} },
         }
@@ -292,7 +310,7 @@ describe("main.lua (simulated KOReader)", function()
             assert.equal(0, #env.transport.requests)
         end)
 
-        it("links the open book by ISBN after one confirmation", function()
+        it("links the open book by ISBN without asking", function()
             load(readerUi("uuid:x\nisbn:9788429195828"),
                  { [AUTH_PATH] = signedInStore() })
             env.transport = Fakes.transport({
@@ -301,33 +319,33 @@ describe("main.lua (simulated KOReader)", function()
             assert.is_true(item.enabled_func())
             item.callback{ updateItems = function() end }
 
-            local box = lastShown(env, "confirm")
-            assert.truthy(box.text:find("Reverte-Management · 2020", 1, true))
-            box.ok_callback()
-            assert.truthy(lastShown(env, "info").text:find("Linked to:", 1, true))
+            assert.is_nil(lastShown(env, "confirm"))
+            assert.truthy(lastShown(env, "info").text:find(
+                "Reverte-Management · 2020", 1, true))
             local saved = env.files[LEDGER_PATH].data.books["a218"]
             assert.equal(DIARIO.id, saved.literal_id)
             assert.equal("isbn", saved.source)
             assert.equal("This book: Diario para estoicos", item.text_func())
         end)
 
-        it("links nothing when the confirmation is dismissed", function()
-            load(readerUi("isbn:9788429195828"),
-                 { [AUTH_PATH] = signedInStore() })
-            env.transport = Fakes.transport({
-                { 200, { data = { book = DIARIO } } } })
-            findItem(menu.sub_item_table, "Link this book").callback()
-            local box = lastShown(env, "confirm")
-            box.cancel_callback() -- also what tapping outside does
-            box.ok_callback()     -- a late tap must not link either
-            local data = env.files[LEDGER_PATH].data
-            assert.is_nil(data.books and data.books["a218"])
-        end)
-
-        it("lets the user pick an edition from a search", function()
+        it("links by title and author when only one edition matches",
+           function()
             load(readerUi("uuid:x"), { [AUTH_PATH] = signedInStore() })
             env.transport = Fakes.transport({
                 { 200, { data = { searchBookV2 = { DIARIO } } } } })
+            findItem(menu.sub_item_table, "Link this book").callback()
+            assert.is_nil(lastShown(env, "menu"))
+            assert.equal("title_author",
+                env.files[LEDGER_PATH].data.books["a218"].source)
+        end)
+
+        local OTHER_EDITION = { id = "ed2", title = "Diario para estoicos",
+            publisher = "Otra", authors = { { name = "Ryan Holiday" } } }
+
+        it("lets the user pick when several editions match", function()
+            load(readerUi("uuid:x"), { [AUTH_PATH] = signedInStore() })
+            env.transport = Fakes.transport({ { 200, { data = {
+                searchBookV2 = { DIARIO, OTHER_EDITION } } } } })
             findItem(menu.sub_item_table, "Link this book").callback()
             local list = lastShown(env, "menu")
             assert.equal("Diario para estoicos Ryan Holiday", list.subtitle)
@@ -338,8 +356,8 @@ describe("main.lua (simulated KOReader)", function()
 
         it("closing the edition list links nothing", function()
             load(readerUi("uuid:x"), { [AUTH_PATH] = signedInStore() })
-            env.transport = Fakes.transport({
-                { 200, { data = { searchBookV2 = { DIARIO } } } } })
+            env.transport = Fakes.transport({ { 200, { data = {
+                searchBookV2 = { DIARIO, OTHER_EDITION } } } } })
             findItem(menu.sub_item_table, "Link this book").callback()
             local list = lastShown(env, "menu")
             list.close_callback()
@@ -475,19 +493,20 @@ describe("main.lua (simulated KOReader)", function()
                 { 200, { data = { createMoment = { id = "m1" } } } },
             })
             findItem(menu.sub_item_table, "Sync this book").callback()
-            lastShown(env, "confirm").ok_callback()
             assert.equal(3, #env.transport.requests)
             assert.truthy(lastShown(env, "info").text:find("Uploaded: 1", 1, true))
         end)
 
         it("does not sync when the edition choice is dismissed", function()
-            load(readerUi("isbn:9788429195828", { { datetime = "1",
+            load(readerUi(nil, { { datetime = "1",
                 drawer = "lighten", text = "Uno." } }),
                 { [AUTH_PATH] = signedInStore() })
-            env.transport = Fakes.transport({
-                { 200, { data = { book = DIARIO } } } })
+            env.transport = Fakes.transport({ { 200, { data = {
+                searchBookV2 = { DIARIO, { id = "ed2",
+                    title = "Diario para estoicos",
+                    authors = { { name = "Ryan Holiday" } } } } } } } })
             findItem(menu.sub_item_table, "Sync this book").callback()
-            lastShown(env, "confirm").cancel_callback()
+            lastShown(env, "menu").close_callback()
             assert.equal(1, #env.transport.requests)
         end)
 
@@ -506,7 +525,7 @@ describe("main.lua (simulated KOReader)", function()
                 { 200, { data = { momentsByHandleAndBookId = {} } } },
                 { 200, { data = { createMoment = { id = "m1" } } } },
             })
-            findItem(menu.sub_item_table, "Sync all books").callback()
+            findItem(menu.sub_item_table, "Sync now").callback()
             local text = lastShown(env, "info").text
             assert.truthy(text:find("Uploaded: 1\nAlready synchronized: 0\n"
                 .. "Pending: 1", 1, true))
@@ -572,188 +591,512 @@ describe("main.lua (simulated KOReader)", function()
         end)
     end)
 
-    describe("sync when Wi-Fi connects", function()
-        local function linkedLedger()
-            return Fakes.store{ books = { a218 = { literal_id = DIARIO.id,
-                title = "Diario para estoicos", description = "Diario",
-                local_title = "Diario para estoicos", source = "isbn" } } }
-        end
-
-        local function settingsStore(extra)
-            local values = { auto_sync_on_wifi = true }
-            for k, v in pairs(extra or {}) do values[k] = v end
-            return Fakes.store(values)
-        end
-
+    describe("automatic sync", function()
         local SETTINGS_PATH = "/settings/literal_sync.lua"
+        local PAGE_RECORD = { id = "rp1", bookId = DIARIO.id, progress = 381,
+                              capacity = 416, unit = "Page", completed = false }
 
-        local function loadAuto(annotations, settings)
-            load(readerUi(nil, annotations or { { datetime = "1",
-                drawer = "lighten", text = "Uno.", pageno = 3 } }),
-                { [AUTH_PATH] = signedInStore(), [LEDGER_PATH] = linkedLedger(),
-                  [SETTINGS_PATH] = settings or settingsStore() })
+        local function linkedLedger(extra)
+            local data = { books = { a218 = { literal_id = DIARIO.id,
+                title = "Diario para estoicos", description = "Diario",
+                isbn13 = "9788429195828",
+                local_title = "Diario para estoicos", source = "isbn" } } }
+            for k, v in pairs(extra or {}) do data[k] = v end
+            return Fakes.store(data)
         end
 
-        -- Runs queued timers (Wi-Fi delay, pacing) until none remain.
+        local function settings(values)
+            return Fakes.store(values or {})
+        end
+
+        local function progresses(list)
+            return { 200, { data = { readingProgresses = list } } }
+        end
+
+        local function states(status)
+            return { 200, { data = { myReadingStates = status and {
+                { id = "s1", bookId = DIARIO.id, status = status } } or {} } } }
+        end
+
+        local function updated(value)
+            return { 200, { data = { updateReadingProgress = {
+                id = "rp1", bookId = DIARIO.id, progress = value } } } }
+        end
+
+        local function stateSet(status)
+            return { 200, { data = { updateReadingState = {
+                id = "s1", bookId = DIARIO.id, status = status } } } }
+        end
+
+        -- Opens the book (ReaderReady) in a fresh KOReader process, at
+        -- screen page `page` of 100 (default 10, i.e. already 10 % read).
+        local function open(files, annotations, status, page)
+            load(readerUi(nil, annotations, status), files)
+            env.page = page or 10
+            plugin:onReaderReady()
+        end
+
+        -- Fires the 15-minute check as UIManager would (removing it first).
+        local function firePeriodic()
+            for i, t in ipairs(env.timers) do
+                if t.seconds == 15 * 60 then
+                    table.remove(env.timers, i).fn()
+                    return
+                end
+            end
+            error("no periodic check scheduled")
+        end
+
+        -- Runs queued timers (delays, pacing) until none remain, except the
+        -- 15-minute periodic check, which re-arms itself.
         local function runTimers()
             local guard = 0
-            while #env.timers > 0 do
+            local i = 1
+            while i <= #env.timers do
                 guard = guard + 1
-                assert(guard < 100, "timer loop")
-                table.remove(env.timers, 1).fn()
+                assert(guard < 200, "timer loop")
+                if env.timers[i].seconds == 15 * 60 then
+                    i = i + 1
+                else
+                    table.remove(env.timers, i).fn()
+                    i = 1
+                end
             end
         end
 
-        it("is off by default and does nothing then", function()
-            load(readerUi(nil, { { datetime = "1", drawer = "lighten",
-                text = "Uno." } }),
-                { [AUTH_PATH] = signedInStore(), [LEDGER_PATH] = linkedLedger() })
-            local item = findItem(findItem(menu.sub_item_table, "Settings")
-                .sub_item_table, "Sync when Wi-Fi connects")
-            assert.is_false(item.checked_func())
-            plugin:onNetworkConnected()
-            assert.equal(0, #env.timers)
-            item.callback()
-            assert.is_true(item.checked_func())
-            assert.truthy(item.help_text:find("never turned on", 1, true))
+        local function readTo(page)
+            for p = env.page + 1, page do
+                env.page = p
+                plugin:onPageUpdate(p)
+            end
+        end
+
+        local function reading()
+            return env.files[LEDGER_PATH].data.reading.a218
+        end
+
+        local function files(extra)
+            local f = { [AUTH_PATH] = signedInStore(),
+                        [LEDGER_PATH] = linkedLedger(),
+                        [SETTINGS_PATH] = settings() }
+            for k, v in pairs(extra or {}) do f[k] = v end
+            return f
+        end
+
+        local function settingsItem(text)
+            return findItem(findItem(menu.sub_item_table, "Settings")
+                .sub_item_table, text)
+        end
+
+        it("offers the requested options, on by default except Wi-Fi",
+           function()
+            load()
+            for __, name in ipairs({ "Automatic progress sync",
+                    "Sync reading status", "Mark started books as reading",
+                    "Mark finished books automatically",
+                    "Never decrease progress", "Sync on book close",
+                    "Sync when connection is available" }) do
+                assert.is_true(settingsItem(name).checked_func(), name)
+            end
+            local wifi = settingsItem("Enable Wi-Fi automatically")
+            assert.is_false(wifi.checked_func())
+            wifi.callback()
+            assert.is_true(wifi.checked_func())
+            -- Actions, not switches.
+            assert.is_nil(findItem(menu.sub_item_table, "Sync now").checked_func)
+            assert.is_nil(findItem(menu.sub_item_table,
+                "Reset reading progress").checked_func)
+            assert.equal("Literal Sync: sync now",
+                         env.actions.literal_sync_all.title)
         end)
 
-        it("uploads in the background after Wi-Fi connects", function()
-            loadAuto()
+        it("migrates 1.0.0 data without losing anything", function()
+            local old_ledger = Fakes.store{
+                books = { a218 = { literal_id = DIARIO.id, title = "Diario" } },
+                highlights = { fp1 = { book = "a218", state = "synced",
+                                       moment_id = "m1" } },
+            }
+            local auth = signedInStore()
+            local token = auth.data.token
+            load(nil, { [AUTH_PATH] = auth, [LEDGER_PATH] = old_ledger,
+                        [SETTINGS_PATH] = settings{ auto_sync_on_wifi = false,
+                            export_notes = true,
+                            last_sync = { time = 1, uploaded = 1 } } })
+            local data = old_ledger.data
+            assert.equal(2, data.schema)
+            assert.equal(DIARIO.id, data.books.a218.literal_id)
+            assert.equal("m1", data.highlights.fp1.moment_id)
+            assert.same({}, data.reading)
+            local s = env.files[SETTINGS_PATH].data
+            assert.is_false(s.sync_when_online) -- the user's choice is kept
+            assert.is_nil(s.auto_sync_on_wifi)
+            assert.is_true(s.export_notes)
+            assert.equal(token, auth.data.token)
+            assert.equal("Account: @reader", account().text_func())
+            -- Running again changes nothing.
+            local flushes = old_ledger.flushes
+            load(nil, { [AUTH_PATH] = auth, [LEDGER_PATH] = old_ledger,
+                        [SETTINGS_PATH] = env.files[SETTINGS_PATH] })
+            assert.equal(flushes, old_ledger.flushes)
+        end)
+
+        it("tracks the furthest point in memory: no I/O, no requests per page",
+           function()
+            open(files())
+            local ledger = env.files[LEDGER_PATH]
+            local flushes = ledger.flushes
+            readTo(65)
+            plugin:onPageUpdate(20) -- back to a highlight at 20 %
+            env.page = 20
+            readTo(30)
+            assert.equal(flushes, ledger.flushes)
+            assert.equal(0, #env.transport.requests)
+            plugin:onSaveSettings() -- KOReader's own save points
+            assert.equal(flushes + 1, ledger.flushes)
+            assert.near(0.65, reading().max, 1e-9)
+            assert.equal("Reading progress: 65 %",
+                findItem(menu.sub_item_table, "Reading progress").text_func())
+        end)
+
+        it("survives a restart and keeps the maximum, not the position",
+           function()
+            local f = files()
+            open(f)
+            readTo(65)
+            plugin:onSuspend()
+            env = nil
+            -- KOReader restarts, the book reopens at 30 %.
+            load(readerUi(), f)
+            env.page = 30
+            plugin:onReaderReady()
+            assert.near(0.65, reading().max, 1e-9)
+        end)
+
+        it("syncs on close: one read, then only what changed", function()
+            open(files())
+            readTo(95)
+            env.transport = Fakes.transport({
+                progresses({ PAGE_RECORD }), states("IS_READING"),
+                updated(395),
+            })
+            plugin:onCloseDocument()
+            runTimers()
+            local vars = env.transport.requests[3].body.variables
+            assert.same({ bookId = DIARIO.id, unit = "Page", capacity = 416,
+                          progress = 395, readingProgressId = "rp1" }, vars)
+            assert.equal(0, #env.notifications) -- progress is silent
+            assert.equal(0, #env.shown)         -- no dialogs
+            -- Close again without reading: nothing is sent at all.
+            open(env.files)
+            env.transport = Fakes.transport({})
+            plugin:onCloseDocument()
+            runTimers()
+            assert.equal(0, #env.transport.requests)
+        end)
+
+        it("reads offline and sends when the connection comes back",
+           function()
+            open(files())
+            env.connected = false
+            readTo(50)
+            plugin:onCloseDocument()
+            runTimers()
+            assert.equal(0, #env.transport.requests)
+            assert.equal(0, env.wifi_before) -- Wi-Fi is not turned on
+
+            -- Later, in the file browser, Wi-Fi connects.
+            local f = env.files
+            load(nil, f)
+            env.connected = true
+            env.transport = Fakes.transport({
+                progresses({}), states("IS_READING"),
+                { 200, { data = { __type = { enumValues = {
+                    { name = "Page" }, { name = "Percent" } } } } } },
+                updated(50),
+            })
+            plugin:onNetworkConnected()
+            plugin:onNetworkConnected() -- flapping: one sync only
+            runTimers()
+            assert.equal(4, #env.transport.requests)
+            assert.same({ bookId = DIARIO.id, unit = "Percent",
+                          capacity = 100, progress = 50 },
+                        env.transport.requests[4].body.variables)
+        end)
+
+        it("never lowers Literal's progress", function()
+            open(files())
+            readTo(50)
+            env.transport = Fakes.transport({
+                progresses({ PAGE_RECORD }), states("IS_READING") })
+            plugin:onCloseDocument()
+            runTimers()
+            assert.equal(2, #env.transport.requests)
+        end)
+
+        it("does not mark books as started just for opening them", function()
+            env = nil
+            load(readerUi(), files())
+            env.page = 0
+            plugin:onReaderReady()
+            env.transport = Fakes.transport({})
+            plugin:onCloseDocument()
+            runTimers()
+            assert.equal(0, #env.transport.requests)
+            -- Books in the history that were never opened since 1.1 are not
+            -- touched either (no reading record).
+            assert.is_nil(env.files[LEDGER_PATH].data.reading.other)
+        end)
+
+        it("marks a book as Reading when it is started", function()
+            open(files())
+            env.transport = Fakes.transport({
+                progresses({}), states(nil), stateSet("IS_READING"),
+                updated(12),
+            })
+            env.files[SETTINGS_PATH]:saveSetting("percent_unit", "Percent")
+            readTo(12)
+            plugin:onCloseDocument()
+            runTimers()
+            assert.equal("IS_READING",
+                env.transport.requests[3].body.variables.readingStatus)
+            assert.equal(12, env.transport.requests[4].body.variables.progress)
+            assert.truthy(reading().started_at)
+        end)
+
+        it("marks a finished book as Finished, with a short notice", function()
+            open(files(), nil, "complete")
+            env.transport = Fakes.transport({
+                progresses({ PAGE_RECORD }), states("IS_READING"),
+                updated(416), stateSet("FINISHED"),
+            })
+            plugin:onCloseDocument()
+            runTimers()
+            assert.equal("FINISHED",
+                env.transport.requests[4].body.variables.readingStatus)
+            assert.equal(1, #env.notifications)
+            assert.truthy(env.notifications[1].text:find(
+                "Diario para estoicos marked as finished", 1, true))
+            assert.truthy(reading().finished_at)
+        end)
+
+        it("resets progress for a re-read, on request only", function()
+            open(files(), nil, "complete")
+            reading().sent = { fraction = 1, status = "FINISHED" }
+            env.page = 5
+            env.connected = false
+            findItem(menu.sub_item_table, "Reset reading progress")
+                .callback{ updateItems = function() end }
+            lastShown(env, "confirm").ok_callback()
+            assert.is_true(reading().reset_pending)
+            assert.truthy(lastShown(env, "info").text:find("next sync", 1, true))
+            env.connected = true
+            env.transport = Fakes.transport({
+                progresses({ PAGE_RECORD }), states("FINISHED"),
+                stateSet("IS_READING"), updated(21),
+            })
+            plugin:onCloseDocument()
+            runTimers()
+            assert.equal("IS_READING",
+                env.transport.requests[3].body.variables.readingStatus)
+            assert.equal(21, env.transport.requests[4].body.variables.progress)
+        end)
+
+        it("respects the switches", function()
+            open(files{ [SETTINGS_PATH] = settings{ sync_on_close = false } })
+            readTo(50)
+            plugin:onCloseDocument()
+            runTimers()
+            assert.equal(0, #env.transport.requests)
+
+            open(files{ [SETTINGS_PATH] = settings{ sync_when_online = false } })
+            plugin:onNetworkConnected()
+            assert.equal(0, #env.timers - 1) -- only the periodic check
+        end)
+
+        it("turns Wi-Fi on at close only when enabled, then hands it back",
+           function()
+            open(files{ [SETTINGS_PATH] = settings{ auto_wifi = true } })
+            readTo(95)
+            env.connected = false
+            env.transport = Fakes.transport({
+                progresses({ PAGE_RECORD }), states("IS_READING"),
+                updated(395),
+            })
+            plugin:onCloseDocument()
+            runTimers()
+            assert.equal(1, env.wifi_before)
+            assert.equal(1, env.wifi_after)
+            assert.equal(3, #env.transport.requests)
+        end)
+
+        it("does not turn Wi-Fi on when there is nothing to send", function()
+            open(files{ [SETTINGS_PATH] = settings{ auto_wifi = true } },
+                 nil, nil, 0)
+            env.connected = false
+            plugin:onCloseDocument()
+            runTimers()
+            assert.equal(0, env.wifi_before)
+        end)
+
+        it("checks every 15 minutes while reading, only when connected",
+           function()
+            open(files())
+            readTo(95)
+            env.connected = false
+            env.transport = Fakes.transport({})
+            firePeriodic()
+            runTimers()
+            assert.equal(0, #env.transport.requests)
+            assert.equal(0, env.wifi_before)
+            env.connected = true
+            env.transport = Fakes.transport({
+                progresses({ PAGE_RECORD }), states("IS_READING"),
+                updated(395),
+            })
+            firePeriodic()
+            runTimers()
+            assert.equal(3, #env.transport.requests)
+            -- Nothing new: the next check makes no request.
+            env.transport = Fakes.transport({})
+            firePeriodic()
+            runTimers()
+            assert.equal(0, #env.transport.requests)
+            plugin:onCloseWidget()
+            assert.equal(0, #env.timers)
+        end)
+
+        it("links a started book in the background when unambiguous",
+           function()
+            open({ [AUTH_PATH] = signedInStore(),
+                   [SETTINGS_PATH] = settings{ percent_unit = "Percent" } })
+            readTo(30)
+            env.transport = Fakes.transport({
+                { 200, { data = { searchBookV2 = { DIARIO } } } },
+                progresses({}), states("IS_READING"), updated(30),
+            })
+            plugin:onCloseDocument()
+            runTimers()
+            assert.equal(DIARIO.id,
+                env.files[LEDGER_PATH].data.books.a218.literal_id)
+            assert.equal(30, env.transport.requests[4].body.variables.progress)
+        end)
+
+        it("asks for the edition once, while reading, when ambiguous",
+           function()
+            local f = { [AUTH_PATH] = signedInStore(),
+                        [SETTINGS_PATH] = settings() }
+            open(f)
+            readTo(30)
+            local other = { id = "ed2", title = "Diario para estoicos",
+                            authors = { { name = "Ryan Holiday" } } }
+            env.transport = Fakes.transport({ { 200, { data = {
+                searchBookV2 = { DIARIO, other } } } } })
+            plugin:onCloseDocument()
+            runTimers()
+            assert.equal(0, #env.shown) -- never a dialog in the background
+            assert.is_true(reading().needs_choice)
+
+            -- Next time the book is opened (online): the list, once.
+            open(f)
+            env.transport = Fakes.transport({ { 200, { data = {
+                searchBookV2 = { DIARIO, other } } } } })
+            runTimers()
+            local list = lastShown(env, "menu")
+            assert.truthy(list)
+            list.close_callback()
+            open(f)
+            runTimers()
+            assert.is_nil(lastShown(env, "menu"))
+        end)
+
+        it("keeps syncing highlights in the same run", function()
+            open(files(), { { datetime = "1", drawer = "lighten",
+                              text = "Uno.", pageno = 3 } })
+            readTo(95)
             env.transport = Fakes.transport({
                 { 200, { data = { momentsByHandleAndBookId = {} } } },
                 { 200, { data = { createMoment = { id = "m1" } } } },
+                progresses({ PAGE_RECORD }), states("IS_READING"),
+                updated(395),
             })
-            plugin:onNetworkConnected()
-            plugin:onNetworkConnected() -- flapping: still one pending timer
-            assert.equal(1, #env.timers)
-            assert.equal(5, env.timers[1].seconds)
-            assert.equal(0, #env.transport.requests)
+            plugin:onCloseDocument()
             runTimers()
-
-            assert.equal(2, #env.transport.requests)
-            assert.equal("Uno.", env.transport.requests[2].body.variables.quote)
-            assert.equal(0, env.online_calls) -- never asks to turn Wi-Fi on
-            assert.is_nil(lastShown(env, "info")) -- no dialogs
-            assert.is_nil(lastShown(env, "confirm"))
-            assert.equal(1, #env.notifications)
+            assert.equal(5, #env.transport.requests)
             assert.equal("Literal Sync: 1 highlights uploaded.",
                          env.notifications[1].text)
             assert.truthy(findItem(menu.sub_item_table, "Last sync")
                 .text_func():find("(auto)", 1, true))
         end)
 
-        it("pauses through UI timers instead of blocking", function()
-            loadAuto({
-                { datetime = "1", drawer = "lighten", text = "Uno." },
-                { datetime = "2", drawer = "lighten", text = "Dos." },
-            })
-            env.transport = Fakes.transport({
-                { 200, { data = { momentsByHandleAndBookId = {} } } },
-                { 200, { data = { createMoment = { id = "m1" } } } },
-                { 200, { data = { createMoment = { id = "m2" } } } },
-            })
-            plugin:onNetworkConnected()
-            table.remove(env.timers, 1).fn() -- the Wi-Fi delay
-            -- The sync yielded: it waits on a timer, the UI is free.
-            assert.is_true(#env.timers >= 1)
-            assert.is_true(#env.transport.requests < 3)
-            runTimers()
-            assert.equal(3, #env.transport.requests)
-        end)
-
-        it("skips unlinked books, disabled sessions and lost Wi-Fi", function()
-            -- Not linked: nothing is sent and no dialog is shown.
-            load(readerUi(nil, { { datetime = "1", drawer = "lighten",
-                text = "Uno." } }),
-                { [AUTH_PATH] = signedInStore(),
-                  [SETTINGS_PATH] = settingsStore() })
-            plugin:onNetworkConnected()
-            runTimers()
-            assert.equal(0, #env.transport.requests)
-            assert.equal(0, #env.shown)
-
-            -- Signed out.
-            load(readerUi(nil, { { datetime = "1", drawer = "lighten",
-                text = "Uno." } }),
-                { [LEDGER_PATH] = linkedLedger(),
-                  [SETTINGS_PATH] = settingsStore() })
-            plugin:onNetworkConnected()
-            runTimers()
-            assert.equal(0, #env.transport.requests)
-
-            -- Wi-Fi dropped during the delay.
-            loadAuto()
-            env.connected = false
-            plugin:onNetworkConnected()
-            runTimers()
-            assert.equal(0, #env.transport.requests)
-        end)
-
-        it("makes no request when nothing is pending", function()
-            loadAuto()
-            env.transport = Fakes.transport({
-                { 200, { data = { momentsByHandleAndBookId = {} } } },
-                { 200, { data = { createMoment = { id = "m1" } } } },
-            })
-            plugin:onNetworkConnected()
-            runTimers()
-            assert.equal(2, #env.transport.requests)
-            -- Later connection, interval elapsed, nothing new.
-            env.files[SETTINGS_PATH]:saveSetting("last_auto_sync", 0)
-            env.transport = Fakes.transport({})
-            env.notifications = {}
-            plugin:onNetworkConnected()
-            runTimers()
-            assert.equal(0, #env.transport.requests)
-            assert.equal(0, #env.notifications)
-        end)
-
-        it("runs at most once every 15 minutes", function()
-            loadAuto(nil, settingsStore{ last_auto_sync = os.time() - 60 })
-            plugin:onNetworkConnected()
-            runTimers()
-            assert.equal(0, #env.transport.requests)
-        end)
-
-        it("notifies a rejected session without any dialog", function()
-            loadAuto()
+        it("handles a rejected session without dialogs", function()
+            open(files())
+            readTo(95)
             env.transport = Fakes.transport({ { 200, { data = cjson.null,
                 errors = { { message = "Unauthenticated user" } } } } })
-            plugin:onNetworkConnected()
+            plugin:onCloseDocument()
             runTimers()
             assert.equal(0, #env.shown)
             assert.truthy(env.notifications[1].text:find("sign in again", 1, true))
             assert.equal("Account: Session rejected, sign in again",
                          account().text_func())
+            -- Nothing was marked as sent: it goes out after signing in again.
+            assert.is_nil(reading().sent)
+        end)
+
+        it("waits through UI timers instead of blocking", function()
+            open(files(), { { datetime = "1", drawer = "lighten", text = "Uno." },
+                            { datetime = "2", drawer = "lighten", text = "Dos." } },
+                 nil, 0)
+            env.transport = Fakes.transport({
+                { 200, { data = { momentsByHandleAndBookId = {} } } },
+                { 200, { data = { createMoment = { id = "m1" } } } },
+                { 200, { data = { createMoment = { id = "m2" } } } },
+            })
+            plugin:onCloseDocument()
+            table.remove(env.timers, 1).fn() -- the close delay
+            assert.is_true(#env.transport.requests < 3) -- yielded to the UI
+            runTimers()
+            assert.equal(3, #env.transport.requests)
         end)
 
         it("keeps a manual sync from overlapping a background one", function()
-            loadAuto()
+            open(files(), { { datetime = "1", drawer = "lighten", text = "Uno." } },
+                 nil, 0)
             env.transport = Fakes.transport({
                 { 200, { data = { momentsByHandleAndBookId = {} } } },
                 { 200, { data = { createMoment = { id = "m1" } } } },
             })
             plugin:onNetworkConnected()
-            table.remove(env.timers, 1).fn() -- starts, then waits on pacing
+            local delay
+            for i, t in ipairs(env.timers) do
+                if t.seconds == 5 then delay = table.remove(env.timers, i) end
+            end
+            delay.fn() -- starts, then waits on pacing
             findItem(menu.sub_item_table, "Sync this book").callback()
             assert.truthy(lastShown(env, "info").text:find(
                 "already running", 1, true))
             runTimers()
             assert.equal(2, #env.transport.requests)
-            -- Finished: manual sync works again (nothing left to send).
+            -- Finished: manual sync works again, with nothing left to send.
             env.transport = Fakes.transport({})
             findItem(menu.sub_item_table, "Sync this book").callback()
+            assert.equal(0, #env.transport.requests)
             assert.truthy(lastShown(env, "info").text:find(
-                "Synchronization complete", 1, true))
+                "Uploaded: 0\nAlready synchronized: 1", 1, true))
         end)
 
-        it("cancels the pending timer when the view closes", function()
-            loadAuto()
-            plugin:onNetworkConnected()
-            assert.equal(1, #env.timers)
-            plugin:onCloseWidget()
-            assert.equal(0, #env.timers)
+        it("Sync now sends progress, status and highlights with a report",
+           function()
+            open(files(), nil, "complete")
+            env.transport = Fakes.transport({
+                progresses({ PAGE_RECORD }), states("IS_READING"),
+                updated(416), stateSet("FINISHED"),
+            })
+            findItem(menu.sub_item_table, "Sync now").callback()
+            local text = lastShown(env, "info").text
+            assert.truthy(text:find("Reading progress updated: 1", 1, true))
+            assert.truthy(text:find("Marked as finished: Diario para estoicos",
+                                    1, true))
         end)
     end)
 end)

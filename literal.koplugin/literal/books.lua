@@ -194,21 +194,75 @@ function Books.rank(results, info)
     return out
 end
 
+local function foldedTitle(book)
+    return Text.fold(book.title or "")
+end
+
+local function authorMatches(info, book)
+    local remote_authors = Text.tokens(table.concat(authorNames(book), " "))
+    for _, name in ipairs(info.authors or {}) do
+        for word in pairs(Text.tokens(name)) do
+            if #word > 2 and remote_authors[word] then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function titleMatches(info, book)
+    local local_title = Text.fold(info.title or "")
+    if local_title == "" then
+        return false
+    end
+    local with_subtitle = Text.fold((book.title or "") .. " "
+                                    .. (book.subtitle or ""))
+    return foldedTitle(book) == local_title or with_subtitle == local_title
+end
+
+--[[--
+The one search result that certainly is the local book, or nil.
+Certain means: same title (accents, case and punctuation ignored), a shared
+author surname, and no other result that also matches. Several editions of
+the same work therefore stay ambiguous and are left to the user.
+]]
+function Books.unambiguous(results, info)
+    if not info.authors or #info.authors == 0 then
+        return nil
+    end
+    local found
+    for _, book in ipairs(results or {}) do
+        if type(book) == "table" and book.id and titleMatches(info, book)
+                and authorMatches(info, book) then
+            if found and found.id ~= book.id then
+                return nil
+            end
+            found = book
+        end
+    end
+    return found
+end
+
 --[[--
 Resolves the Literal edition of a local book. Asynchronous in style because
 KOReader dialogs are; tests drive the callbacks synchronously.
+
+Order: saved link → ISBN (exact, linked without asking) → title + author
+search (linked without asking only when unambiguous) → the user chooses.
 
 @tparam table o
   - api: literal.api instance
   - ledger: literal.ledger instance
   - info: result of Annotations.bookInfo
   - now: function returning epoch seconds
-  - ignore_link: bool, true to choose again
-  - prompt: {
-      confirmIsbn(book, on_yes, on_search, on_skip),
-      chooseCandidate(candidates, query, on_pick(book|nil), on_search(text)),
-    }
-  - done(link|nil, err|nil): `nil, nil` means skipped by the user
+  - ignore_link: bool, true when the user asks to choose another edition
+    (nothing is linked automatically then)
+  - unattended: bool, never prompt: ambiguous books end with reason
+    "ambiguous" and stay unlinked
+  - prompt: { chooseCandidate(candidates, query, on_pick(book|nil),
+              on_search(text)) } (not used when unattended)
+  - done(link|nil, err|nil, reason|nil): `nil, nil` means skipped or
+    ambiguous (`reason == "ambiguous"`)
 ]]
 function Books.resolve(o)
     if not o.ignore_link then
@@ -233,13 +287,11 @@ function Books.resolve(o)
         return o.done(link)
     end
 
-    local search
-    search = function(query)
-        local results, err = o.api:searchBooks(query)
-        if not results then
-            return o.done(nil, err)
+    local function choose(candidates, query, search)
+        if o.unattended then
+            return o.done(nil, nil, "ambiguous")
         end
-        o.prompt.chooseCandidate(Books.rank(results, o.info), query,
+        o.prompt.chooseCandidate(candidates, query,
             function(book)
                 if book then
                     return save(book, "search")
@@ -249,19 +301,45 @@ function Books.resolve(o)
             search)
     end
 
+    local search
+    search = function(query, automatic, extra)
+        local results, err = o.api:searchBooks(query)
+        if not results then
+            return o.done(nil, err)
+        end
+        if automatic and not o.ignore_link then
+            local book = Books.unambiguous(results, o.info)
+            if book then
+                return save(book, "title_author")
+            end
+        end
+        local candidates = Books.rank(results, o.info)
+        if extra then
+            for i = #candidates, 1, -1 do
+                if candidates[i].id == extra.id then
+                    table.remove(candidates, i)
+                end
+            end
+            table.insert(candidates, 1, extra)
+        end
+        return choose(candidates, query,
+                      function(text) return search(text, false) end)
+    end
+
     for _, isbn in ipairs(Books.parseIsbns(o.info.identifiers)) do
         local book, err = o.api:bookByIsbn(isbn)
         if err then
             return o.done(nil, err)
         end
         if book then
-            return o.prompt.confirmIsbn(book,
-                function() return save(book, "isbn") end,
-                function() return search(Books.searchQuery(o.info)) end,
-                function() return o.done(nil, nil) end)
+            if not o.ignore_link then
+                return save(book, "isbn")
+            end
+            -- Changing the edition: offer the ISBN match first.
+            return search(Books.searchQuery(o.info), false, book)
         end
     end
-    return search(Books.searchQuery(o.info))
+    return search(Books.searchQuery(o.info), true)
 end
 
 return Books

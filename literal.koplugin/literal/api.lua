@@ -1,8 +1,13 @@
 --[[--
 GraphQL client for Literal (https://literal.club/graphql/).
 
-Only the operations validated against the real API on 2026-12-10 are
-implemented (see docs/01-research.md, section 6).
+Operations and where they come from (nothing is guessed):
+  - login, book, searchBookV2, createMoment, momentsByHandleAndBookId:
+    validated against the real API on 2026-12-10 (docs/01-research.md, §6).
+  - readingProgresses, updateReadingProgress: captured from literal.club's own
+    web app by the user on 2026-12-10 (docs/04-reading-sync.md).
+  - myReadingStates, updateReadingState, Book.pageCount: used by two
+    independent open-source clients (raycast/extensions, Rabrg).
 
 Dependencies are injected so the module can be tested without KOReader:
 
@@ -24,6 +29,14 @@ personal text.
 
 local Api = {
     ENDPOINT = "https://literal.club/graphql/",
+    -- ReadingStatus values (raycast/extensions, Rabrg).
+    STATUS_WANTS_TO_READ = "WANTS_TO_READ",
+    STATUS_IS_READING = "IS_READING",
+    STATUS_FINISHED = "FINISHED",
+    STATUS_DROPPED = "DROPPED",
+    STATUS_NONE = "NONE",
+    -- ReadingProgressUnit value seen in the web app.
+    UNIT_PAGE = "Page",
     USER_AGENT = "literal.koplugin",
     -- Minimum seconds between two requests (conservative; limits unknown).
     PACING_SECONDS = 1,
@@ -68,6 +81,13 @@ query GetBookByIsbn($isbn13: String!) {
   book(where: { isbn13: $isbn13 }) {]] .. BOOK_FIELDS .. [[}
 }]]
 
+-- Separate from BOOK_FIELDS on purpose: if this field ever fails, linking
+-- (which only needs the validated fields) keeps working.
+local QUERY_BOOK_PAGES = [[
+query GetBookPages($isbn13: String!) {
+  book(where: { isbn13: $isbn13 }) { id pageCount }
+}]]
+
 local QUERY_SEARCH = [[
 query SearchBooks($query: String!) {
   searchBookV2(query: $query) {]] .. BOOK_FIELDS .. [[}
@@ -77,6 +97,40 @@ local QUERY_MOMENTS = [[
 query momentsByHandleAndBookId($bookId: String!, $handle: String) {
   momentsByHandleAndBookId(bookId: $bookId, handle: $handle) {]]
     .. MOMENT_FIELDS .. [[}
+}]]
+
+local PROGRESS_FIELDS = "id bookId progress capacity unit completed createdAt"
+
+local QUERY_READING_PROGRESSES = [[
+query readingProgresses($bookIds: [String!]!, $active: Boolean) {
+  readingProgresses(bookIds: $bookIds, active: $active) {]]
+    .. PROGRESS_FIELDS .. [[}
+}]]
+
+local QUERY_UPDATE_PROGRESS = [[
+mutation updateReadingProgress($bookId: String!, $unit: ReadingProgressUnit!,
+    $capacity: Int, $progress: Int!, $readingProgressId: String) {
+  updateReadingProgress(bookId: $bookId, unit: $unit, capacity: $capacity,
+      progress: $progress, readingProgressId: $readingProgressId) {]]
+    .. PROGRESS_FIELDS .. [[}
+}]]
+
+local QUERY_MY_READING_STATES = [[
+query myReadingStates {
+  myReadingStates { id status bookId }
+}]]
+
+local QUERY_UPDATE_READING_STATE = [[
+mutation updateReadingState($bookId: String!, $readingStatus: ReadingStatus!) {
+  updateReadingState(bookId: $bookId, readingStatus: $readingStatus) {
+    id status bookId
+  }
+}]]
+
+-- Standard GraphQL introspection; Literal may have it disabled.
+local QUERY_PROGRESS_UNITS = [[
+query progressUnits {
+  __type(name: "ReadingProgressUnit") { enumValues { name } }
 }]]
 
 local QUERY_CREATE_MOMENT = [[
@@ -258,6 +312,16 @@ function Api:bookByIsbn(isbn13)
     return type(data.book) == "table" and data.book or nil
 end
 
+--- Page count of an edition, or nil when Literal has none.
+function Api:bookPageCount(isbn13)
+    local data, err = self:request(QUERY_BOOK_PAGES, { isbn13 = isbn13 })
+    if not data then
+        return nil, err
+    end
+    local book = type(data.book) == "table" and data.book or nil
+    return book and tonumber(book.pageCount) or nil
+end
+
 --- @treturn table|nil array of books (possibly empty)
 function Api:searchBooks(text)
     local data, err = self:request(QUERY_SEARCH, { query = text })
@@ -303,6 +367,105 @@ function Api:createMoment(moment)
         return nil, makeError(Api.ERR_RESPONSE, "createMoment: no id returned")
     end
     return created
+end
+
+--- True when a GraphQL error rejected a ReadingProgressUnit value. Such
+-- validation errors are raised before anything is applied.
+function Api.isUnitError(err)
+    if not err or err.kind ~= Api.ERR_GRAPHQL then
+        return false
+    end
+    local message = err.message or ""
+    return message:find("ReadingProgressUnit", 1, true) ~= nil
+        or message:find("$unit", 1, true) ~= nil
+end
+
+--- Progress records for several books in one request.
+-- @treturn table|nil array of `{ id, bookId, progress, capacity, unit, completed }`
+function Api:readingProgresses(book_ids, active)
+    local data, err = self:request(QUERY_READING_PROGRESSES,
+        { bookIds = book_ids, active = active })
+    if not data then
+        return nil, err
+    end
+    if type(data.readingProgresses) ~= "table" then
+        return nil, makeError(Api.ERR_RESPONSE,
+            "readingProgresses: unexpected response")
+    end
+    return data.readingProgresses
+end
+
+--- Sets the progress of a book (an absolute value: safe to repeat).
+-- @tparam table p `{ book_id, unit, progress, capacity?, progress_id? }`
+function Api:updateReadingProgress(p)
+    local data, err = self:request(QUERY_UPDATE_PROGRESS, {
+        bookId = p.book_id,
+        unit = p.unit,
+        capacity = p.capacity,
+        progress = p.progress,
+        readingProgressId = p.progress_id,
+    })
+    if not data then
+        return nil, err
+    end
+    if type(data.updateReadingProgress) ~= "table" then
+        return nil, makeError(Api.ERR_RESPONSE,
+            "updateReadingProgress: unexpected response")
+    end
+    return data.updateReadingProgress
+end
+
+--- All reading states of the signed-in user (one request).
+-- @treturn table|nil map bookId → status
+function Api:readingStates()
+    local data, err = self:request(QUERY_MY_READING_STATES, {})
+    if not data then
+        return nil, err
+    end
+    if type(data.myReadingStates) ~= "table" then
+        return nil, makeError(Api.ERR_RESPONSE,
+            "myReadingStates: unexpected response")
+    end
+    local map = {}
+    for _, state in ipairs(data.myReadingStates) do
+        if type(state) == "table" and state.bookId then
+            map[state.bookId] = state.status
+        end
+    end
+    return map
+end
+
+--- Sets the shelf status of a book (absolute value: safe to repeat).
+function Api:updateReadingState(book_id, status)
+    local data, err = self:request(QUERY_UPDATE_READING_STATE,
+        { bookId = book_id, readingStatus = status })
+    if not data then
+        return nil, err
+    end
+    if type(data.updateReadingState) ~= "table" then
+        return nil, makeError(Api.ERR_RESPONSE,
+            "updateReadingState: unexpected response")
+    end
+    return data.updateReadingState
+end
+
+--- Values of ReadingProgressUnit, or nil when introspection is closed.
+function Api:progressUnits()
+    local data, err = self:request(QUERY_PROGRESS_UNITS, {})
+    if not data then
+        return nil, err
+    end
+    local enum = type(data.__type) == "table" and data.__type or nil
+    if not enum or type(enum.enumValues) ~= "table" then
+        return nil
+    end
+    local values = {}
+    for _, value in ipairs(enum.enumValues) do
+        if type(value) == "table" and type(value.name) == "string" then
+            table.insert(values, value.name)
+        end
+    end
+    return values
 end
 
 return Api
