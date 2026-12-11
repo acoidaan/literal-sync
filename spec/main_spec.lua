@@ -989,6 +989,56 @@ describe("main.lua (simulated KOReader)", function()
             assert.equal(30, env.transport.requests[4].body.variables.progress)
         end)
 
+        it("a book Literal cannot look up does not stop the sync",
+           function()
+            open({ [AUTH_PATH] = signedInStore(),
+                   [SETTINGS_PATH] = settings{ percent_unit = "Percent" } })
+            readTo(30)
+            env.transport = Fakes.transport({
+                { 200, { data = Fakes.json.null,
+                         errors = { { message = "Search is unavailable" } } } },
+            })
+            findItem(menu.sub_item_table, "Sync now").callback()
+            local text = lastShown(env, "info").text
+            assert.falsy(text:find("stopped", 1, true))
+            assert.falsy(text:find("connection", 1, true))
+            assert.truthy(text:find("could not look up: 1", 1, true))
+            assert.truthy(text:find(
+                "Details: SearchBooks · graphql · HTTP 200: Search is unavailable",
+                1, true))
+            -- Kept for the "Last sync" item, and logged for crash.log.
+            local last = env.files[SETTINGS_PATH].data.last_sync
+            assert.truthy(last.error:find("Search is unavailable", 1, true))
+            local logged = false
+            for __, entry in ipairs(env.logs) do
+                local parts = {}
+                for i = 1, select("#", unpack(entry)) do
+                    parts[i] = tostring(entry[i])
+                end
+                if table.concat(parts, " "):find("SearchBooks", 1, true) then
+                    logged = true
+                end
+            end
+            assert.is_true(logged)
+            -- Not looked up again until tomorrow.
+            assert.truthy(reading().link_error)
+        end)
+
+        it("shows Literal's answer when progress is refused", function()
+            open(files())
+            readTo(60)
+            env.transport = Fakes.transport({
+                progresses({}), states("IS_READING"),
+                { 400, { errors = { { message = 'Variable "$progress" got invalid value' } } } },
+            })
+            env.files[SETTINGS_PATH]:saveSetting("percent_unit", "Percent")
+            findItem(menu.sub_item_table, "Sync now").callback()
+            local text = lastShown(env, "info").text
+            assert.truthy(text:find("Synchronization complete", 1, true))
+            assert.truthy(text:find("Details: updateReadingProgress", 1, true))
+            assert.truthy(text:find("retried on the next sync", 1, true))
+        end)
+
         it("asks for the edition once, while reading, when ambiguous",
            function()
             local f = { [AUTH_PATH] = signedInStore(),

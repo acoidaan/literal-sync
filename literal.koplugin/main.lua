@@ -40,7 +40,7 @@ local Sync = require("literal/sync")
 local Ui = require("literal/ui")
 local transport = require("literal/transport")
 
-local VERSION = "1.1.1"
+local VERSION = "1.1.2"
 local MENU_ID = "literal_sync"
 local AUTH_FILE = "literal_sync_auth.lua"
 local LEDGER_FILE = "literal_sync_ledger.lua"
@@ -76,6 +76,12 @@ local JSON = {
     decode = rapidjson.decode,
     null = rapidjson.null,
 }
+
+-- Every error Literal returns goes to KOReader's log (crash.log), with the
+-- operation's name: enough to diagnose a failed sync from the device.
+local function logApiError(err)
+    logger.warn("literal: request failed:", Api.describe(err))
+end
 
 local function blockingSleep(seconds)
     ffiUtil.usleep(math.floor(seconds * 1000000))
@@ -181,6 +187,7 @@ local function sharedState()
         json = JSON,
         clock = monotonicSeconds,
         sleep = blockingSleep,
+        on_error = logApiError,
     }
     shared = {
         api = api,
@@ -596,6 +603,11 @@ function LiteralSync:showReadingDetails()
         table.insert(lines, "")
         table.insert(lines, _("Not linked: several Literal editions match. Use Link this book."))
     end
+    local last_error = record.last_error or record.link_error
+    if last_error then
+        table.insert(lines, "")
+        table.insert(lines, T(_("Last error from Literal: %1"), last_error))
+    end
     Ui.info(table.concat(lines, "\n"))
 end
 
@@ -800,6 +812,7 @@ local function newReport()
                     failed = 0, no_scale = 0, kept_ahead = 0,
                     considered = 0 },
         to_choose = 0,
+        link_failed = 0,
     }
 end
 
@@ -848,6 +861,13 @@ function LiteralSync:formatReport(report)
         table.insert(notes, T(_("Progress not sent for %1 book(s): Literal has no page count for that edition."),
                               r.no_scale))
     end
+    if (report.link_failed or 0) > 0 then
+        table.insert(notes, T(_("Books Literal could not look up: %1. They are tried again tomorrow."),
+                              report.link_failed))
+    end
+    if report.error then
+        table.insert(notes, T(_("Details: %1"), Api.describe(report.error)))
+    end
     if (r.kept_ahead or 0) > 0 then
         table.insert(notes, T(_("Literal is further than this device for %1 book(s), so it was not lowered. To lower it, open the book and use Reset reading progress."),
                               r.kept_ahead))
@@ -871,7 +891,8 @@ local function recordSync(state, report, automatic)
     local h, r = report.highlights, report.reading
     logger.info("literal: sync finished", automatic and "auto" or "manual",
                 h.uploaded, h.already, h.pending, h.failed,
-                r.progress_updated, r.status_updated, report.stopped)
+                r.progress_updated, r.status_updated, r.failed,
+                report.stopped, report.error and Api.describe(report.error))
     state.settings:saveSetting("last_sync", {
         time = os.time(),
         uploaded = h.uploaded,
@@ -881,6 +902,7 @@ local function recordSync(state, report, automatic)
         progress = r.progress_updated,
         status = r.status_updated,
         stopped = report.stopped,
+        error = report.error and Api.describe(report.error) or nil,
         automatic = automatic or nil,
     })
     state.settings:flush()
@@ -1003,17 +1025,25 @@ local function runWork(state, api, work, sleep, progress)
                 result.link, result.err, result.reason = link, err, reason
             end,
         }
-        if result.err then
-            if result.err.kind == Api.ERR_AUTH then
-                report.stopped = Sync.STOP_AUTH
-            elseif result.err.kind == Api.ERR_RATE_LIMIT then
-                report.stopped = Sync.STOP_RATE_LIMIT
-            else
-                report.stopped = Sync.STOP_CONNECTION
-            end
+        local err = result.err
+        if err and (err.kind == Api.ERR_AUTH or err.kind == Api.ERR_RATE_LIMIT
+                or err.kind == Api.ERR_NETWORK) then
+            report.stopped = err.kind == Api.ERR_AUTH and Sync.STOP_AUTH
+                or err.kind == Api.ERR_RATE_LIMIT and Sync.STOP_RATE_LIMIT
+                or Sync.STOP_CONNECTION
+            report.error = err
             return report
         end
+        -- Any other answer about this book: tried again tomorrow, and the
+        -- other books go on.
         item.record.link_checked_at = os.time()
+        if err then
+            item.record.link_error = Api.describe(err)
+            report.link_failed = report.link_failed + 1
+            report.error = err
+        else
+            item.record.link_error = nil
+        end
         if result.link then
             item.record.needs_choice = nil
             if Reading.needsSync(item.record, opts) then
@@ -1046,6 +1076,7 @@ local function runWork(state, api, work, sleep, progress)
         end
         if h.stopped then
             report.stopped = h.stopped
+            report.error = h.error
             return report
         end
     end
@@ -1076,6 +1107,7 @@ local function runWork(state, api, work, sleep, progress)
         local r = reading_sync:run(work.reading_entries)
         report.reading = r
         report.stopped = r.stopped
+        report.error = r.error or report.error
     end
     return report
 end
@@ -1133,6 +1165,7 @@ function LiteralSync.startBackground(trigger, snapshot)
             json = JSON,
             clock = monotonicSeconds,
             token = state.auth:getToken(),
+            on_error = logApiError,
         }
         local report
         Background.start(function(sleep)
@@ -1565,7 +1598,19 @@ function LiteralSync:addToMainMenu(menu_items)
                 text_func = function()
                     return self:getLastSyncText()
                 end,
-                enabled_func = function() return false end,
+                -- Tappable only when Literal answered with an error.
+                enabled_func = function()
+                    local last = self.settings:readSetting("last_sync")
+                    return last ~= nil and last.error ~= nil
+                end,
+                keep_menu_open = true,
+                callback = function()
+                    local last = self.settings:readSetting("last_sync")
+                    if last and last.error then
+                        Ui.info(self:getLastSyncText() .. "\n\n"
+                            .. T(_("Details: %1"), last.error))
+                    end
+                end,
                 separator = true,
             },
             {

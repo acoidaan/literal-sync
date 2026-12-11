@@ -44,7 +44,7 @@ but that has not been tested.
 
 ## Installation
 
-1. Download `literal.koplugin-1.1.1.zip` and unzip it.
+1. Download `literal.koplugin-1.1.2.zip` and unzip it.
 2. Connect the Kindle by USB and copy the `literal.koplugin` folder to
    `koreader/plugins/` (on a Kindle: `/mnt/us/koreader/plugins/literal.koplugin`).
 3. Eject and restart KOReader.
@@ -66,7 +66,7 @@ or updated from the terminal, with a backup first and a one-command restore:
 
 ```sh
 cd /mnt/us/literal-sync-install
-sh literal-sync-kindle.sh install literal.koplugin-1.1.1.tar.gz
+sh literal-sync-kindle.sh install literal.koplugin-1.1.2.tar.gz
 sh literal-sync-kindle.sh restore
 ```
 

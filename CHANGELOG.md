@@ -2,6 +2,27 @@
 
 All notable changes. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.2] - 2026-12-11
+
+### Fixed
+- One book could stop the whole sync with "The connection was
+  interrupted" whatever Literal had answered. Now only a real connection
+  problem, a rejected session or the rate limit stops a sync; any other
+  answer about one book (an error, an unexpected response, a server
+  error on that book, a failed lookup) fails only that book, which is
+  retried later, and the other books go on. This applies to linking,
+  highlights, reading progress and reading status.
+- A first progress in percent that Literal refuses for another reason
+  than the unit is tried once in the edition's pages.
+
+### Added
+- The report shows what Literal answered (*Details:* operation, error,
+  HTTP status, message). *Last sync* can be tapped to see it again, and
+  *Reading progress* shows the last error of the book.
+- Every error Literal returns is written to KOReader's log with the
+  operation's name (never passwords, tokens or request bodies).
+  `sh literal-sync-kindle.sh log` shows those lines over SSH.
+
 ## [1.1.1] - 2026-12-11
 
 ### Fixed

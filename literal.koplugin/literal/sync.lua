@@ -152,8 +152,14 @@ function Sync:syncBook(book, uploaded)
     end
     local moments, err = self:_readRemote(book.link.literal_id)
     if not moments then
+        if err.kind == Api.ERR_GRAPHQL or err.kind == Api.ERR_HTTP then
+            -- Literal refused to list this book's moments: its highlights
+            -- stay pending, the other books go on.
+            return nil, err
+        end
         return stopFor(err), err
     end
+    local last_err
     local remote = {}
     for __, moment in ipairs(moments) do
         if type(moment.quote) == "string" and moment.id then
@@ -210,12 +216,13 @@ function Sync:syncBook(book, uploaded)
         else
             self:_record(item.fingerprint, {
                 state = Ledger.FAILED,
-                last_error = create_err.message,
+                last_error = Api.describe(create_err),
             })
+            last_err = create_err
         end
     end
     self:_settleDuplicates(duplicates, key)
-    return nil
+    return nil, last_err
 end
 
 --[[--
@@ -234,6 +241,8 @@ function Sync:run(books)
             local stop, err = self:syncBook(book, uploaded)
             if stop then
                 report.stopped, report.error = stop, err
+            elseif err then
+                report.error = err  -- a book failed; the others went on
             end
         end
     end

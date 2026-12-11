@@ -201,6 +201,81 @@ describe("literal.reading_sync", function()
         assert.equal(1, report.progress_updated)
     end)
 
+    it("a refused shelf-state query fails the books, without stopping",
+       function()
+        local engine, t, ledger = setup({
+            progresses({}),
+            graphqlError("Cannot return null for non-nullable field"),
+        }, "Percent")
+        local e = entry(0.4)
+        local report = engine:run({ e })
+        assert.is_nil(report.stopped)
+        assert.equal(1, report.failed)
+        assert.equal(2, #t.requests)
+        assert.truthy(e.record.last_error:find("myReadingStates", 1, true))
+        assert.equal("Cannot return null for non-nullable field",
+                     report.error.message)
+        assert.is_true(ledger.store.flushes > 0)
+        -- Retried on later syncs, at most MAX_ATTEMPTS times for the same
+        -- values (no request loop).
+        assert.equal(1, e.record.failures)
+        e.record.failures = Reading.MAX_ATTEMPTS
+        assert.is_false(Reading.needsSync(e.record, ALL_ON))
+    end)
+
+    it("a refused book does not stop the others", function()
+        local other = { literal_id = "other", isbn13 = "9780000000002" }
+        local engine, t = setup({
+            progresses({}), states({}),
+            graphqlError("Book is not available"),
+            { 200, { data = { updateReadingState = { id = "s2" } } } },
+            updated(30),
+        }, "Percent")
+        local a, b = entry(0.4), entry(0.3, nil, other)
+        b.key = "b2"
+        local report = engine:run({ a, b })
+        assert.is_nil(report.stopped)
+        assert.equal(1, report.failed)
+        assert.equal(1, report.progress_updated)
+        assert.equal("other", t.requests[4].body.variables.bookId)
+        assert.equal("Book is not available", report.error.message)
+    end)
+
+    it("a server error on the first percent progress tries pages once",
+       function()
+        local engine, t, __, units = setup({
+            progresses({}), states({ [BOOK] = "IS_READING" }),
+            { 500, { errors = { { message = "Internal server error" } } } },
+            { 200, { data = { book = { id = BOOK, pageCount = 416 } } } },
+            updated(166),
+        })
+        local report = engine:run({ entry(0.4) })
+        assert.is_nil(report.stopped)
+        assert.equal(1, report.progress_updated)
+        assert.same({ bookId = BOOK, unit = "Page", capacity = 416,
+                      progress = 166 }, t.requests[5].body.variables)
+        assert.is_nil(units()) -- not remembered: it may work next time
+    end)
+
+    it("a failed status change is not retried as pages", function()
+        local engine, t = setup({
+            progresses({}), states({}),
+            graphqlError("Cannot change the status"),
+        })
+        local e = entry(0.4)
+        local report = engine:run({ e })
+        assert.equal(3, #t.requests)
+        assert.equal(1, report.failed)
+        assert.is_nil(report.stopped)
+    end)
+
+    it("still stops on a network error", function()
+        local engine = setup({ { nil, "timeout" } })
+        local report = engine:run({ entry(0.4) })
+        assert.equal(Sync.STOP_CONNECTION, report.stopped)
+        assert.equal("readingProgresses", report.error.op)
+    end)
+
     it("falls back to the edition's pages when percent is rejected",
        function()
         local engine, t, ledger, units = setup({

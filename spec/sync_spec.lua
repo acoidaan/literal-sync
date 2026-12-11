@@ -236,6 +236,25 @@ describe("literal.sync", function()
             assert.equal(1, report.uploaded)
         end)
 
+        it("skips a book whose moments Literal refuses, and goes on",
+           function()
+            local other = { literal_id = "other-book", title = "Otro" }
+            local sync, t = setup({
+                { 200, { data = Fakes.json.null,
+                         errors = { { message = "Book not found" } } } },
+                ok_moments(), ok_created("m9"),
+            })
+            local report = sync:run({
+                book({ hl("1", "Uno.") }),
+                book({ hl("2", "Dos.") }, other, "b2"),
+            })
+            assert.is_nil(report.stopped)
+            assert.equal(1, report.uploaded)
+            assert.equal(1, report.pending) -- the refused book stays pending
+            assert.equal("Book not found", report.error.message)
+            assert.equal(3, #t.requests)
+        end)
+
         it("marks a rejected highlight failed and continues", function()
             local sync, _, ledger = setup({ ok_moments(),
                 { 200, { data = Fakes.json.null,
@@ -244,9 +263,12 @@ describe("literal.sync", function()
             local report = sync:run({ book({ hl("1", "Uno."), hl("2", "Dos.") }) })
             local record = ledger:getHighlight("1|p0-1|p1-1")
             assert.equal(Ledger.FAILED, record.state)
-            assert.equal("quote too long", record.last_error)
+            assert.equal("createMoment · graphql · HTTP 200: quote too long",
+                         record.last_error)
             assert.same({ 1, 0, 1 }, { report.uploaded, report.pending,
                                        report.failed })
+            assert.is_nil(report.stopped)
+            assert.equal("quote too long", report.error.message)
         end)
 
         it("gives up on a highlight after MAX_ATTEMPTS failures", function()

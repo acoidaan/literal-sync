@@ -108,6 +108,36 @@ describe("literal.api", function()
             assert.is_false(Api.isAmbiguous(err))
         end)
 
+        it("names the operation and passes errors to on_error", function()
+            local seen = {}
+            local api = newApi({ { 200, { data = Fakes.json.null,
+                errors = { { message = "Book not found" } } } } })
+            api.on_error = function(e) table.insert(seen, e) end
+            local _, err = api:searchBooks("x")
+            assert.equal("SearchBooks", err.op)
+            assert.equal(err, seen[1])
+            assert.equal("SearchBooks · graphql · HTTP 200: Book not found",
+                         Api.describe(err))
+        end)
+
+        it("never passes the sign-in's message to on_error", function()
+            local seen = {}
+            local api = newApi({ { 400, { errors = { { message =
+                'Variable "$password" got invalid value "secret"' } } } } })
+            api.on_error = function(e) table.insert(seen, e) end
+            local _, err = api:login("a@b.c", "secret")
+            assert.equal("login", seen[1].op)
+            assert.is_nil(seen[1].message)
+            assert.falsy(Api.describe(seen[1]):find("secret", 1, true))
+            assert.truthy(err.message) -- the dialog still gets Literal's text
+        end)
+
+        it("shortens long messages in describe", function()
+            local text = Api.describe{ op = "x", kind = "graphql",
+                                       message = string.rep("a", 400) }
+            assert.is_true(#text < 200)
+        end)
+
         it("reports other 4xx as HTTP errors", function()
             local api = newApi({ { 400, "bad request" } })
             local _, err = api:searchBooks("x")

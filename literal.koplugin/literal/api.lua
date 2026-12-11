@@ -22,7 +22,8 @@ Dependencies are injected so the module can be tested without KOReader:
 Every call returns `result` on success or `nil, err`, where `err` is a table
 `{ kind = Api.ERR_*, message = string, http_status = number|nil }`.
 Requests and responses are never logged: they contain credentials and
-personal text.
+personal text. `on_error` (optional) receives each error, with the operation
+name in `err.op`, for KOReader's log (see Api.describe).
 
 @module literal.api
 ]]
@@ -204,16 +205,8 @@ function Api:_pace()
     self._last_request = self.clock()
 end
 
---[[--
-Sends one GraphQL operation.
-
-@tparam string query
-@tparam table variables
-@tparam[opt] table opts `{ anonymous = true }` to omit the token
-@treturn table|nil `data` field of the response
-@treturn table|nil error, see module doc
-]]
-function Api:request(query, variables, opts)
+-- The request itself; Api:request adds the operation name and the hook.
+local function doRequest(self, query, variables, opts)
     opts = opts or {}
     local body, encode_err = self.json.encode({
         query = query,
@@ -277,6 +270,60 @@ function Api:request(query, variables, opts)
         return nil, makeError(Api.ERR_RESPONSE, "unexpected response", status)
     end
     return payload.data
+end
+
+-- Operation name of a GraphQL document ("query GetBookByIsbn(…" → GetBookByIsbn).
+local function operationName(query)
+    return query:match("^%s*%a+%s+([%w_]+)") or "request"
+end
+
+--[[--
+Sends one GraphQL operation.
+
+@tparam string query
+@tparam table variables
+@tparam[opt] table opts `{ anonymous = true }` to omit the token
+@treturn table|nil `data` field of the response
+@treturn table|nil error, see module doc; it also carries `op`, the
+  operation name
+]]
+function Api:request(query, variables, opts)
+    local data, err = doRequest(self, query, variables, opts)
+    if err then
+        err.op = operationName(query)
+        if self.on_error then
+            local logged = err
+            if err.op == "login" then
+                -- Validation messages can quote variable values: the
+                -- sign-in's message is never passed on.
+                logged = { op = err.op, kind = err.kind,
+                           http_status = err.http_status }
+            end
+            pcall(self.on_error, logged)
+        end
+    end
+    return data, err
+end
+
+--- One line for a report or a log: operation, kind, HTTP status and
+-- Literal's message, shortened. Never contains credentials.
+function Api.describe(err)
+    if type(err) ~= "table" then
+        return tostring(err)
+    end
+    local parts = { err.op or "request", err.kind or "error" }
+    if err.http_status then
+        table.insert(parts, "HTTP " .. tostring(err.http_status))
+    end
+    local text = table.concat(parts, " · ")
+    local message = tostring(err.message or "")
+    if message ~= "" and message ~= err.kind then
+        if #message > 160 then
+            message = message:sub(1, 157) .. "..."
+        end
+        text = text .. ": " .. message
+    end
+    return text
 end
 
 --- Logs in. The password is only used for this request.
