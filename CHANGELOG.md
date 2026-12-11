@@ -2,6 +2,14 @@
 
 All notable changes. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.5] - 2026-12-11
+
+### Fixed
+- Republished 1.1.4's fixes: the files attached to the v1.1.4 release were
+  an earlier build that still showed only the best 8 editions, so
+  editions without an ISBN (such as some of *1984*'s) could not be chosen.
+  No code changes since 1.1.4.
+
 ## [1.1.4] - 2026-12-11
 
 ### Fixed

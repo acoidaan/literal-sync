@@ -98,4 +98,5 @@ LuaJIT bytecode compile of every file. 0 warnings, 0 errors.
 | 1.1.1 | Installed over SSH. The new book still showed "Synchronization stopped"; the cause was not visible on the device, so 1.1.2 shows and logs Literal's answer |
 | 1.1.2 | The report showed the cause: `readingProgresses · graphql · HTTP 200: Cannot read properties of null (reading 'profile')` for *1984*, a book with no progress on Literal (fixed in 1.1.3) |
 | 1.1.3 | *1984* got its first progress (4 %) and *Currently reading* on Literal, but on an automatically chosen edition; changing it did not resend the progress (fixed in 1.1.4) |
-| 1.1.4 | **Not yet tested on the device** |
+| 1.1.4 | The release files were an earlier build (8 editions at most); republished as 1.1.5 |
+| 1.1.5 | **Not yet tested on the device** |
