@@ -2,24 +2,62 @@
 
 All notable changes. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-10
+
+### Added
+- **Install over SSH without a computer** (`tools/kindle/`): an installer
+  for the Kindle's shell. It backs up the plugin and its data files before
+  installing, checks the package (SHA-256, gzip, Lua syntax with KOReader's
+  LuaJIT), rolls back on failure, and restores any backup with one command.
+  The release adds a `.tar.gz` package and a text block to paste when the
+  Kindle cannot download files.
+- **Reading progress on Literal**: the furthest point you have read, as a
+  percentage, or in pages of the linked edition when Literal already tracks
+  the book in pages. Going back to an earlier chapter or highlight never
+  lowers it; jumps (links, table of contents, footnotes) are ignored.
+- **Reading status**: books become *Reading* once 1 % is read (opening a
+  book is not enough) and *Finished* when marked as finished in KOReader or
+  read to the last page. Start and finish dates are recorded locally.
+- **Automatic sync**: on book close / back to Home, every 15 minutes while
+  reading (only when already connected) and when a connection becomes
+  available. Nothing is requested when nothing changed.
+- **Reset reading progress** (for re-reads) and **Sync now** actions.
+- Settings: Automatic progress sync, Sync reading status, Mark started books
+  as reading, Mark finished books automatically, Never decrease progress,
+  Sync on book close, Sync when connection is available (all on), Enable
+  Wi-Fi automatically (off; uses KOReader's own Wi-Fi settings).
+- *Reading progress* item with started / finished dates and the value on
+  Literal.
+- Started books that are not linked are linked in the background when the
+  match is unambiguous; otherwise the edition list is shown once, the next
+  time the book is opened.
+
+### Changed
+- Linking no longer asks for confirmation of an exact ISBN match, nor of a
+  title + author search with a single matching edition. It asks only when
+  several editions match.
+- *Sync all books* is now *Sync now* (highlights, progress and status). The
+  gesture action keeps its id, so assigned gestures keep working.
+- *Sync when Wi-Fi connects* is now *Sync when connection is available*
+  (your previous choice is kept) and also sends progress and status.
+
+### Migration
+- Automatic and additive: credentials, links, highlight states and settings
+  are kept. The previous ledger is copied to
+  `literal_sync_ledger.v1.bak.lua` first.
+
 ## [1.0.0] - 2026-12-10
 
 ### Added
 - **Sync when Wi-Fi connects** (Settings, off by default): uploads new
   highlights of linked books in the background each time Wi-Fi connects.
-  Never turns Wi-Fi on, never shows dialogs, at most once every 15 minutes,
-  short notification only when something was uploaded or the session needs
-  attention.
-- Literal Sync is now the first item of the *Tools* tab (page 1), in the
-  reader and the file browser, without modifying KOReader files.
-- "(auto)" marker on *Last sync* for automatic runs.
+- Literal Sync is the first item of the *Tools* tab (page 1), in the reader
+  and the file browser, without modifying KOReader files.
 - README, license, testing and storage documentation.
 
 ### Changed
 - One shared ledger and session for the reader and file browser, and one
-  sync at a time ("A sync is already running").
-- An unexpected error during a manual sync is reported instead of
-  interrupting KOReader.
+  sync at a time.
 
 ## [0.3.0] - 2026-12-10
 
@@ -29,12 +67,12 @@ All notable changes. Versions follow [Semantic Versioning](https://semver.org/).
 - Deduplication: local fingerprints, adoption of moments already on Literal,
   `in_flight` state for uploads whose result is unknown, limited retries.
 - *Export personal notes* (off by default, with a public-visibility warning).
-- Gesture actions: "Literal Sync: sync this book" and "sync all books".
+- Gesture actions.
 
 ## [0.2.0] - 2026-12-10
 
 ### Added
-- Book linking: saved link → ISBN (one confirmation) → search → manual choice.
+- Book linking: saved link → ISBN → search → manual choice.
 - *Pending highlights* and *Linked books* lists; unlink with hold.
 
 ## [0.1.0] - 2026-12-10

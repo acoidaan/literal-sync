@@ -176,4 +176,51 @@ describe("literal.api", function()
             assert.same({ Api.PACING_SECONDS - 0.25 }, slept)
         end)
     end)
+
+    describe("reading progress and status", function()
+        it("sends updateReadingProgress exactly like Literal's web app",
+           function()
+            local api, t = newApi({ { 200, { data = { updateReadingProgress = {
+                id = "rp1", bookId = "b", progress = 381, capacity = 416,
+                unit = "Page", completed = false } } } } }, { token = "tok" })
+            local result = api:updateReadingProgress{ book_id = "b",
+                unit = "Page", capacity = 416, progress = 381,
+                progress_id = "rp1" }
+            assert.equal(381, result.progress)
+            local body = t.requests[1].body
+            assert.truthy(body.query:find("updateReadingProgress(bookId: $bookId, unit: $unit, capacity: $capacity,", 1, true))
+            assert.truthy(body.query:find("readingProgressId: $readingProgressId", 1, true))
+            assert.same({ bookId = "b", unit = "Page", capacity = 416,
+                          progress = 381, readingProgressId = "rp1" },
+                        body.variables)
+        end)
+
+        it("reads progress of several books and the reading states",
+           function()
+            local api, t = newApi({
+                { 200, { data = { readingProgresses = {} } } },
+                { 200, { data = { myReadingStates = {
+                    { id = "s", bookId = "b", status = "IS_READING" } } } } },
+                { 200, { data = { updateReadingState = Fakes.json.null } } },
+            }, { token = "tok" })
+            assert.same({}, api:readingProgresses({ "a", "b" }, true))
+            assert.same({ a = nil, b = "IS_READING" }, api:readingStates())
+            local ok, err = api:updateReadingState("b", "FINISHED")
+            assert.is_nil(ok)
+            assert.equal(Api.ERR_RESPONSE, err.kind)
+            assert.same({ bookIds = { "a", "b" }, active = true },
+                        t.requests[1].body.variables)
+            assert.same({ bookId = "b", readingStatus = "FINISHED" },
+                        t.requests[3].body.variables)
+        end)
+
+        it("recognises a rejected progress unit", function()
+            assert.is_true(Api.isUnitError({ kind = Api.ERR_GRAPHQL,
+                message = 'Value "Percent" does not exist in "ReadingProgressUnit" enum.' }))
+            assert.is_false(Api.isUnitError({ kind = Api.ERR_NETWORK,
+                message = "ReadingProgressUnit" }))
+            assert.is_false(Api.isUnitError({ kind = Api.ERR_GRAPHQL,
+                message = "Book not found" }))
+        end)
+    end)
 end)

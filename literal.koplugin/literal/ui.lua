@@ -49,30 +49,6 @@ function Ui.busy(text)
     return once(function() UIManager:close(message) end)
 end
 
---- Asks to confirm an edition found by ISBN.
-function Ui.confirmIsbn(book, on_link, on_search, on_skip)
-    local settle = once(function(fn) fn() end)
-    local box
-    box = ConfirmBox:new{
-        text = T(_("Found by ISBN:\n\n%1\n\nLink this book to this Literal edition?"),
-                 Books.describe(book)),
-        ok_text = _("Link"),
-        ok_callback = function() settle(on_link) end,
-        cancel_text = _("Cancel"),
-        cancel_callback = function() settle(on_skip) end,
-        other_buttons = { {
-            {
-                text = _("Search instead"),
-                callback = function()
-                    UIManager:close(box)
-                    settle(on_search)
-                end,
-            },
-        } },
-    }
-    UIManager:show(box)
-end
-
 --- Lets the user pick one edition, search again or skip.
 function Ui.chooseCandidate(candidates, query, on_pick, on_search)
     local settle = once(function(fn, ...) fn(...) end)

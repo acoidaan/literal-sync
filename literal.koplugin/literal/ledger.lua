@@ -4,6 +4,8 @@ Local sync state, stored in a LuaSettings file (literal_sync_ledger.lua).
     books      = { [book_key] = link }
     highlights = { [fingerprint] = { book, state, moment_id, adopted,
                                      attempts, last_error, updated } }
+    reading    = { [book_key] = record }      (since schema 2, see literal.reading)
+    schema     = 2
 
 "Pending" is never stored: it is derived from the local highlights whose
 fingerprint is not `synced`. See docs/02-architecture.md, section 3.
@@ -12,6 +14,7 @@ fingerprint is not `synced`. See docs/02-architecture.md, section 3.
 ]]
 
 local Ledger = {
+    SCHEMA = 2,
     SYNCED = "synced",
     IN_FLIGHT = "in_flight",
     FAILED = "failed",
@@ -24,13 +27,54 @@ function Ledger:new(o)
     self.__index = self
     o.books = o.store:readSetting("books") or {}
     o.highlights = o.store:readSetting("highlights") or {}
+    o.reading = o.store:readSetting("reading") or {}
+    o.schema = o.store:readSetting("schema") or 1
     return o
+end
+
+--[[--
+Upgrades the stored structure. Schema 1 (0.1.0–1.0.0) had `books` and
+`highlights`; schema 2 adds `reading`. Nothing existing is changed or
+removed. `backup()` is called once before the first write, so the previous
+file can be restored by hand.
+@treturn bool true when a migration ran
+]]
+function Ledger:migrate(backup)
+    if self.schema >= Ledger.SCHEMA then
+        return false
+    end
+    if backup then
+        backup()
+    end
+    self.schema = Ledger.SCHEMA
+    self:flush()
+    return true
 end
 
 function Ledger:flush()
     self.store:saveSetting("books", self.books)
     self.store:saveSetting("highlights", self.highlights)
+    self.store:saveSetting("reading", self.reading)
+    self.store:saveSetting("schema", self.schema)
     self.store:flush()
+end
+
+function Ledger:getReading(book_key)
+    return self.reading[book_key]
+end
+
+function Ledger:setReading(book_key, record)
+    self.reading[book_key] = record
+end
+
+--- Reading records as a list `{ key, record }`.
+function Ledger:readingRecords()
+    local list = {}
+    for key, record in pairs(self.reading) do
+        table.insert(list, { key = key, record = record })
+    end
+    table.sort(list, function(a, b) return a.key < b.key end)
+    return list
 end
 
 function Ledger:getLink(book_key)

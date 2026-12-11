@@ -107,9 +107,9 @@ describe("literal.books resolve", function()
         local result = {}
         local o = { api = api, ledger = ledger, info = info,
             now = function() return 1000 end, prompt = prompt,
-            done = function(link, err)
+            done = function(link, err, reason)
                 result.called = true
-                result.link, result.err = link, err
+                result.link, result.err, result.reason = link, err, reason
             end }
         for k, v in pairs(extra or {}) do o[k] = v end
         Books.resolve(o)
@@ -124,51 +124,88 @@ describe("literal.books resolve", function()
         assert.equal(0, #t.requests)
     end)
 
-    it("links by ISBN after one confirmation", function()
+    it("links an exact ISBN match without asking", function()
         local info = { key = "k", title = "Diario para estoicos",
             authors = {}, identifiers = "isbn:9788429195828" }
-        local api, ledger = setup({ { 200, { data = { book = DIARIO } } } })
-        local confirmed
+        local api, ledger, t = setup({ { 200, { data = { book = DIARIO } } } })
         local r = run(api, ledger, info, {
-            confirmIsbn = function(book, yes)
-                confirmed = book
-                yes()
-            end,
+            chooseCandidate = function() error("must not ask") end,
         })
-        assert.same(DIARIO, confirmed)
         assert.equal(DIARIO.id, r.link.literal_id)
         assert.equal("isbn", r.link.source)
         assert.equal(DIARIO.id, ledger:getLink("k").literal_id)
+        assert.equal(1, #t.requests)
     end)
 
-    it("searches instead when the ISBN edition is refused", function()
+    it("links an unambiguous title and author match without asking",
+       function()
+        local api, ledger = setup({
+            { 200, { data = { searchBookV2 = realNoisyResults() } } } })
+        local r = run(api, ledger, INFO, {
+            chooseCandidate = function() error("must not ask") end,
+        })
+        assert.equal(DIARIO.id, r.link.literal_id)
+        assert.equal("title_author", r.link.source)
+    end)
+
+    it("asks when two editions match title and author", function()
+        local other = { id = "ed2", title = "Diario para estoicos",
+            publisher = "Otra", authors = { { name = "Ryan Holiday" } } }
+        local api, ledger = setup({
+            { 200, { data = { searchBookV2 = { DIARIO, other } } } } })
+        local shown
+        local r = run(api, ledger, INFO, {
+            chooseCandidate = function(candidates, _, pick)
+                shown = candidates
+                pick(nil)
+            end,
+        })
+        assert.equal(2, #shown)
+        assert.is_true(r.called)
+        assert.is_nil(r.link)
+        assert.is_nil(ledger:getLink(INFO.key))
+    end)
+
+    it("never asks in unattended mode: ambiguous books stay unlinked",
+       function()
+        local other = { id = "ed2", title = "Diario para estoicos",
+            authors = { { name = "Ryan Holiday" } } }
+        local api, ledger = setup({
+            { 200, { data = { searchBookV2 = { DIARIO, other } } } } })
+        local r = run(api, ledger, INFO, {}, { unattended = true })
+        assert.is_nil(r.link)
+        assert.is_nil(r.err)
+        assert.equal("ambiguous", r.reason)
+        assert.is_nil(ledger:getLink(INFO.key))
+    end)
+
+    it("does not auto-link a different title by the same author", function()
+        local api, ledger = setup({ { 200, { data = { searchBookV2 = {
+            { id = "o", title = "El obstáculo es el camino",
+              authors = { { name = "Ryan Holiday" } } } } } } } })
+        local r = run(api, ledger, INFO, {}, { unattended = true })
+        assert.equal("ambiguous", r.reason)
+    end)
+
+    it("offers the ISBN match first when changing the edition", function()
         local info = { key = "k", title = "Diario para estoicos",
             authors = { "Ryan Holiday" }, identifiers = "isbn:9788429195828" }
         local api, ledger, t = setup({
             { 200, { data = { book = DIARIO } } },
             { 200, { data = { searchBookV2 = realNoisyResults() } } },
         })
+        ledger:setLink("k", { literal_id = "old" })
+        local first
         local r = run(api, ledger, info, {
-            confirmIsbn = function(_, _, search) search() end,
             chooseCandidate = function(candidates, query, pick)
                 assert.equal("Diario para estoicos Ryan Holiday", query)
-                pick(candidates[1])
+                first = candidates[1]
+                pick(candidates[2])
             end,
-        })
+        }, { ignore_link = true })
+        assert.equal(DIARIO.id, first.id)
         assert.equal("search", r.link.source)
         assert.equal(2, #t.requests)
-    end)
-
-    it("never links a search result without a choice", function()
-        local api, ledger = setup({
-            { 200, { data = { searchBookV2 = { DIARIO } } } } })
-        local r = run(api, ledger, INFO, {
-            chooseCandidate = function(_, _, pick) pick(nil) end,
-        })
-        assert.is_true(r.called)
-        assert.is_nil(r.link)
-        assert.is_nil(r.err)
-        assert.is_nil(ledger:getLink(INFO.key))
     end)
 
     it("lets the user search again with other text", function()

@@ -1,8 +1,9 @@
 --[[--
 Literal Sync for KOReader.
 
-Sends KOReader highlights to Literal: manually from the menu or a gesture,
-and optionally in the background whenever Wi-Fi connects.
+Sends highlights, reading progress and reading status to Literal: from the
+menu or a gesture, when a book is closed, periodically while reading (only
+when already online) and whenever a connection becomes available.
 
 @module koplugin.literal
 ]]
@@ -33,19 +34,42 @@ local Auth = require("literal/auth")
 local Background = require("literal/background")
 local Books = require("literal/books")
 local Ledger = require("literal/ledger")
+local Reading = require("literal/reading")
+local ReadingSync = require("literal/reading_sync")
 local Sync = require("literal/sync")
 local Ui = require("literal/ui")
 local transport = require("literal/transport")
 
-local VERSION = "1.0.0"
+local VERSION = "1.1.0"
 local MENU_ID = "literal_sync"
 local AUTH_FILE = "literal_sync_auth.lua"
 local LEDGER_FILE = "literal_sync_ledger.lua"
+local LEDGER_BACKUP_FILE = "literal_sync_ledger.v1.bak.lua"
 local SETTINGS_FILE = "literal_sync.lua"
--- Wait after Wi-Fi connects before an automatic sync (lets DNS settle).
-local AUTO_SYNC_DELAY_SECONDS = 5
--- Minimum time between two automatic syncs (Wi-Fi may flap).
-local AUTO_SYNC_MIN_INTERVAL_SECONDS = 15 * 60
+-- Wait after a connection comes up before syncing (lets DNS settle).
+local ONLINE_DELAY_SECONDS = 5
+-- Connections that flap within this time trigger one sync only.
+local ONLINE_MIN_INTERVAL_SECONDS = 60
+-- While reading, check every so often whether progress is worth sending.
+local PERIODIC_SECONDS = 15 * 60
+-- Unattended linking of an ambiguous book is retried at most once a day.
+local LINK_RETRY_SECONDS = 24 * 3600
+
+--[[--
+Options of Settings. All on by default except Wi-Fi; when that one is on,
+KOReader's own Wi-Fi settings decide how (prompt or turn on) and what
+happens afterwards.
+]]
+local OPTIONS = {
+    progress_sync = true,     -- Automatic progress sync
+    status_sync = true,       -- Sync reading status
+    mark_reading = true,      -- Mark started books as reading
+    mark_finished = true,     -- Mark finished books automatically
+    never_decrease = true,    -- Never decrease progress
+    sync_on_close = true,     -- Sync on book close
+    sync_when_online = true,  -- Sync when connection is available
+    auto_wifi = false,        -- Enable Wi-Fi automatically
+}
 
 local JSON = {
     encode = rapidjson.encode,
@@ -83,6 +107,66 @@ end
 placeFirstInTools("ui/elements/reader_menu_order")
 placeFirstInTools("ui/elements/filemanager_menu_order")
 
+-- ── Shared state and migration ─────────────────────────────────────────
+
+local function copyFile(from, to)
+    local input = io.open(from, "rb")
+    if not input then
+        return false
+    end
+    local content = input:read("*a")
+    input:close()
+    local output = io.open(to, "wb")
+    if not output then
+        return false
+    end
+    output:write(content)
+    output:close()
+    return true
+end
+
+local function fileExists(path)
+    local f = io.open(path, "rb")
+    if f then
+        f:close()
+        return true
+    end
+    return false
+end
+
+--[[--
+Upgrades data from 0.1.0–1.0.0. Credentials, links, highlight states and
+settings are kept as they are; only new keys are added. The ledger is copied
+to literal_sync_ledger.v1.bak.lua before its first change.
+]]
+local function migrate(state, settings_dir)
+    local ledger_path = settings_dir .. "/" .. LEDGER_FILE
+    local backup_path = settings_dir .. "/" .. LEDGER_BACKUP_FILE
+    local migrated = state.ledger:migrate(function()
+        if fileExists(ledger_path) and not fileExists(backup_path) then
+            copyFile(ledger_path, backup_path)
+        end
+    end)
+    local settings = state.settings
+    local changed = false
+    -- 1.0.0 "Sync when Wi-Fi connects" became "Sync when connection is
+    -- available": the user's choice is kept.
+    local old = settings:readSetting("auto_sync_on_wifi")
+    if old ~= nil then
+        if settings:readSetting("sync_when_online") == nil then
+            settings:saveSetting("sync_when_online", old == true)
+        end
+        settings:delSetting("auto_sync_on_wifi")
+        changed = true
+    end
+    if changed then
+        settings:flush()
+    end
+    if migrated then
+        logger.info("literal: storage migrated to schema", Ledger.SCHEMA)
+    end
+end
+
 -- State shared by the reader and file browser instances of the plugin (the
 -- module is loaded once): one copy of the ledger in memory, one sync at a time.
 local shared
@@ -110,7 +194,9 @@ local function sharedState()
         },
         settings = LuaSettings:open(settings_dir .. "/" .. SETTINGS_FILE),
         sync_running = false,
+        rerun = false,
     }
+    migrate(shared, settings_dir)
     return shared
 end
 
@@ -128,21 +214,15 @@ function LiteralSync:init()
     self.ui.menu:registerToMainMenu(self)
 end
 
-function LiteralSync:onCloseWidget()
-    if self.auto_sync_task then
-        UIManager:unschedule(self.auto_sync_task)
-        self.auto_sync_task = nil
-    end
-end
-
 function LiteralSync:onDispatcherRegisterActions()
     Dispatcher:registerAction("literal_sync_book", {
         category = "none", event = "LiteralSyncBook",
         title = _("Literal Sync: sync this book"), reader = true,
     })
+    -- Id kept from 1.0.0 so existing gestures keep working.
     Dispatcher:registerAction("literal_sync_all", {
         category = "none", event = "LiteralSyncAll",
-        title = _("Literal Sync: sync all books"),
+        title = _("Literal Sync: sync now"),
         reader = true, filemanager = true,
     })
 end
@@ -153,7 +233,7 @@ function LiteralSync:onLiteralSyncBook()
 end
 
 function LiteralSync:onLiteralSyncAll()
-    self:syncAllBooks()
+    self:syncNow()
     return true
 end
 
@@ -163,6 +243,10 @@ end
 
 local function formatDateTime(epoch)
     return os.date("%d %b, %H:%M", epoch)
+end
+
+local function percent(fraction)
+    return math.floor((fraction or 0) * 100 + 0.5)
 end
 
 -- User-facing text for an error from literal.api / literal.auth.
@@ -186,6 +270,45 @@ local function describeError(err, context)
     return _("Unexpected answer from Literal. Please try again later.")
 end
 
+-- ── Options ────────────────────────────────────────────────────────────
+
+local function optionOf(settings, key)
+    local value = settings:readSetting(key)
+    if value == nil then
+        return OPTIONS[key] == true
+    end
+    return value == true
+end
+
+local function readingOptionsOf(settings)
+    return {
+        progress_sync = optionOf(settings, "progress_sync"),
+        status_sync = optionOf(settings, "status_sync"),
+        mark_reading = optionOf(settings, "mark_reading"),
+        mark_finished = optionOf(settings, "mark_finished"),
+        never_decrease = optionOf(settings, "never_decrease"),
+    }
+end
+
+function LiteralSync:option(key)
+    return optionOf(self.settings, key)
+end
+
+function LiteralSync:toggleOption(key)
+    self.settings:saveSetting(key, not self:option(key))
+    self.settings:flush()
+end
+
+function LiteralSync:readingOptions()
+    return readingOptionsOf(self.settings)
+end
+
+function LiteralSync:exportNotes()
+    return self.settings:isTrue("export_notes")
+end
+
+-- ── Books ──────────────────────────────────────────────────────────────
+
 function LiteralSync:isReader()
     return self.ui.document ~= nil and self.ui.annotation ~= nil
 end
@@ -206,6 +329,28 @@ function LiteralSync:currentBook()
     return info, Annotations.extract(self.ui.annotation.annotations, md5)
 end
 
+local function sidecarStatus(doc_settings)
+    local summary = doc_settings:readSetting("summary")
+    return type(summary) == "table" and summary.status or nil
+end
+
+local function readSidecar(file)
+    local ok, book = pcall(function()
+        local doc_settings = BookList.getDocSettings(file)
+        return {
+            info = Annotations.bookInfo(doc_settings, file),
+            items = Annotations.extract(
+                Annotations.fromSidecar(doc_settings), md5),
+            status = sidecarStatus(doc_settings),
+        }
+    end)
+    if not ok then
+        logger.warn("literal: cannot read a sidecar")
+        return nil
+    end
+    return book
+end
+
 --- Books from KOReader history (plus the open one) with their highlights.
 function LiteralSync:collectBooks()
     local books, seen = {}, {}
@@ -219,18 +364,9 @@ function LiteralSync:collectBooks()
         if not entry.dim and not seen[file]
                 and BookList.hasBookBeenOpened(file) then
             seen[file] = true
-            local ok, book = pcall(function()
-                local doc_settings = BookList.getDocSettings(file)
-                return {
-                    info = Annotations.bookInfo(doc_settings, file),
-                    items = Annotations.extract(
-                        Annotations.fromSidecar(doc_settings), md5),
-                }
-            end)
-            if ok then
+            local book = readSidecar(file)
+            if book then
                 table.insert(books, book)
-            else
-                logger.warn("literal: cannot read sidecar of a history entry")
             end
         end
     end
@@ -245,7 +381,222 @@ function LiteralSync:requireSession()
     return false
 end
 
--- ── Account ─────────────────────────────────────────────────────────────
+-- ── Reading progress tracking (reader only) ────────────────────────────
+
+function LiteralSync:currentPage()
+    local ok, page = pcall(function() return self.ui:getCurrentPage() end)
+    return ok and tonumber(page) or nil
+end
+
+--- Fraction of the book at a screen page, as KOReader's footer computes it.
+function LiteralSync:fractionAt(page)
+    local doc = self.ui.document
+    if not doc or type(page) ~= "number" then
+        return nil
+    end
+    local ok, fraction = pcall(function()
+        if doc.hasHiddenFlows and doc:hasHiddenFlows() then
+            local flow = doc:getPageFlow(page)
+            return doc:getPageNumberInFlow(page) / doc:getTotalPagesInFlow(flow)
+        end
+        return page / doc:getPageCount()
+    end)
+    if ok and type(fraction) == "number" then
+        return Reading.clamp(fraction)
+    end
+    return nil
+end
+
+function LiteralSync:koreaderStatus()
+    return sidecarStatus(self.ui.doc_settings)
+end
+
+function LiteralSync:onReaderReady()
+    local info = self:currentBookInfo()
+    if not info then
+        return
+    end
+    local now = os.time()
+    local page = self:currentPage()
+    local record = self.ledger:getReading(info.key)
+    if not record then
+        -- First time: start from KOReader's last known position.
+        local fraction = self:fractionAt(page)
+            or self.ui.doc_settings:readSetting("percent_finished")
+        record = Reading.newRecord(info, fraction, now)
+    end
+    record.active = true
+    record.file = info.file
+    record.title = info.title
+    Reading.refresh(record, self:koreaderStatus(), now)
+    self.ledger:setReading(info.key, record)
+    self.ledger:flush()
+    self.tracker = Reading.Tracker.new(record, page, os.time)
+    self.reading_dirty = false
+    self:schedulePeriodic()
+    if record.needs_choice and not record.choice_prompted
+            and NetworkMgr:isConnected() then
+        self:scheduleEditionChoice()
+    end
+end
+
+-- Page turns only update memory: no file is written, no request is made.
+function LiteralSync:onPageUpdate(page)
+    if self.tracker and self.tracker:onPage(page, self:fractionAt(page)) then
+        self.reading_dirty = true
+    end
+end
+
+function LiteralSync:onPosUpdate(pos, page)
+    self:onPageUpdate(page)
+end
+
+--- Saves the reading record if it changed (no network).
+function LiteralSync:persistReading()
+    if not self.tracker or not self:isReader() then
+        return
+    end
+    local changed = Reading.refresh(self.tracker.record, self:koreaderStatus(),
+                                    os.time())
+    if changed or self.reading_dirty then
+        self.reading_dirty = false
+        self.ledger:flush()
+    end
+end
+
+-- KOReader saves the book's settings periodically, on suspend and on close.
+function LiteralSync:onSaveSettings()
+    self:persistReading()
+end
+
+function LiteralSync:onSuspend()
+    self:persistReading()
+end
+
+function LiteralSync:onCloseDocument()
+    self:persistReading()
+    self:cancelTimers()
+    if self.tracker and self:option("sync_on_close") then
+        local snapshot = self:snapshotCurrent()
+        UIManager:scheduleIn(1, function()
+            LiteralSync.startBackground("close", snapshot)
+        end)
+    end
+    self.tracker = nil
+end
+
+function LiteralSync:onCloseWidget()
+    self:cancelTimers()
+end
+
+function LiteralSync:cancelTimers()
+    for __, key in ipairs({ "online_task", "periodic_task", "choice_task" }) do
+        if self[key] then
+            UIManager:unschedule(self[key])
+            self[key] = nil
+        end
+    end
+end
+
+function LiteralSync:schedulePeriodic()
+    if self.periodic_task then
+        UIManager:unschedule(self.periodic_task)
+    end
+    self.periodic_task = function()
+        self.periodic_task = nil
+        if not self.tracker then
+            return
+        end
+        self:persistReading()
+        -- Only when already connected: the periodic sync never turns Wi-Fi on.
+        if self:option("progress_sync") and self:option("sync_when_online")
+                and NetworkMgr:isConnected() then
+            LiteralSync.startBackground("periodic", self:snapshotCurrent())
+        end
+        self:schedulePeriodic()
+    end
+    UIManager:scheduleIn(PERIODIC_SECONDS, self.periodic_task)
+end
+
+--- The open book as plain data, usable after the reader has closed.
+function LiteralSync:snapshotCurrent()
+    local info, items = self:currentBook()
+    if not info then
+        return nil
+    end
+    return { info = info, items = items, status = self:koreaderStatus() }
+end
+
+function LiteralSync:resetReadingProgress(touchmenu_instance)
+    if not self.tracker then
+        return
+    end
+    local fraction = self:fractionAt(self:currentPage())
+        or self.tracker.record.max or 0
+    UIManager:show(ConfirmBox:new{
+        text = T(_("Reset reading progress for this book?\n\nProgress will be tracked again from here (%1 %). At the next sync Literal is set to this value even if it is lower, and a finished book goes back to Reading.\n\nUse it when you re-read a book."),
+                 percent(fraction)),
+        ok_text = _("Reset"),
+        ok_callback = function()
+            if not self.tracker then
+                return
+            end
+            Reading.reset(self.tracker.record, fraction, self:koreaderStatus(),
+                          os.time())
+            self.tracker.streak = 0
+            self.ledger:flush()
+            logger.info("literal: reading progress reset")
+            if touchmenu_instance then touchmenu_instance:updateItems() end
+            if not (NetworkMgr:isConnected()
+                    and LiteralSync.startBackground("reset",
+                                                    self:snapshotCurrent())) then
+                Ui.info(_("Reading progress reset. Literal will be updated at the next sync."))
+            end
+        end,
+    })
+end
+
+function LiteralSync:getReadingText()
+    local record = self.tracker and self.tracker.record
+    if not record then
+        return _("Reading progress")
+    end
+    if record.finished then
+        return _("Reading progress: finished")
+    end
+    return T(_("Reading progress: %1 %"), percent(record.max))
+end
+
+function LiteralSync:showReadingDetails()
+    local record = self.tracker and self.tracker.record
+    if not record then
+        return
+    end
+    local lines = {
+        T(_("Furthest point read: %1 %"), percent(record.max)),
+        T(_("Started: %1"), record.started_at
+            and formatDate(record.started_at) or _("not yet (below 1 %)")),
+        T(_("Finished: %1"), record.finished_at
+            and formatDate(record.finished_at) or _("no")),
+    }
+    local sent = record.sent
+    if sent and sent.fraction then
+        table.insert(lines, "")
+        table.insert(lines, T(_("On Literal: %1 % · %2"),
+            percent(sent.fraction), formatDateTime(sent.at or os.time())))
+    end
+    if record.reset_pending then
+        table.insert(lines, "")
+        table.insert(lines, _("Reset pending: sent at the next sync."))
+    end
+    if record.needs_choice then
+        table.insert(lines, "")
+        table.insert(lines, _("Not linked: several Literal editions match. Use Link this book."))
+    end
+    Ui.info(table.concat(lines, "\n"))
+end
+
+-- ── Account ────────────────────────────────────────────────────────────
 
 function LiteralSync:getAccountSummary()
     local state = self.auth:getState()
@@ -329,11 +680,12 @@ function LiteralSync:confirmSignOut(touchmenu_instance)
     })
 end
 
--- ── Linking ─────────────────────────────────────────────────────────────
+-- ── Linking ────────────────────────────────────────────────────────────
 
 --[[--
-Resolves the Literal edition of a book (link → ISBN → search → choice).
-`on_done(link|nil)` is called only when a link exists at the end.
+Resolves the Literal edition of a book (link → ISBN → title and author →
+choice). Asks only when no match is unambiguous. `on_done(link)` is called
+only when a link exists at the end.
 ]]
 function LiteralSync:resolveBook(info, ignore_link, on_done)
     local idle = function() end
@@ -349,11 +701,6 @@ function LiteralSync:resolveBook(info, ignore_link, on_done)
         now = os.time,
         ignore_link = ignore_link,
         prompt = {
-            confirmIsbn = function(book, on_link, on_search, on_skip)
-                idle()
-                Ui.confirmIsbn(book, on_link,
-                    function() busy() on_search() end, on_skip)
-            end,
             chooseCandidate = function(candidates, query, on_pick, on_search)
                 idle()
                 Ui.chooseCandidate(candidates, query, on_pick,
@@ -370,8 +717,15 @@ function LiteralSync:resolveBook(info, ignore_link, on_done)
                 Ui.info(describeError(err))
                 return
             end
-            if link and on_done then
-                on_done(link)
+            if link then
+                local record = self.ledger:getReading(info.key)
+                if record and record.needs_choice then
+                    record.needs_choice = nil
+                    self.ledger:flush()
+                end
+                if on_done then
+                    on_done(link)
+                end
             end
         end,
     }
@@ -404,19 +758,49 @@ function LiteralSync:linkCurrentBook(touchmenu_instance)
     })
 end
 
--- ── Synchronisation ─────────────────────────────────────────────────────
-
-function LiteralSync:exportNotes()
-    return self.settings:isTrue("export_notes")
+--- Asks once for the edition of the open book when several match.
+function LiteralSync:scheduleEditionChoice()
+    if self.choice_task then
+        return
+    end
+    self.choice_task = function()
+        self.choice_task = nil
+        local info = self:currentBookInfo()
+        local record = info and self.ledger:getReading(info.key)
+        if not record or not record.needs_choice or record.choice_prompted
+                or self.ledger:getLink(info.key) or self.shared.sync_running
+                or not self.auth:isUsable() then
+            return
+        end
+        record.choice_prompted = true
+        self.ledger:flush()
+        self:resolveBook(info, false, function(link)
+            Ui.info(T(_("Linked to:\n\n%1"), link.description))
+        end)
+    end
+    UIManager:scheduleIn(3, self.choice_task)
 end
+
+-- ── Reports ────────────────────────────────────────────────────────────
 
 local STOP_MESSAGES = {
     [Sync.STOP_AUTH] = _("Literal rejected the session. Sign in again in Settings → Account."),
-    [Sync.STOP_CONNECTION] = _("The connection was interrupted. Pending highlights will be checked against Literal and sent next time."),
+    [Sync.STOP_CONNECTION] = _("The connection was interrupted. Everything pending is sent next time."),
     [Sync.STOP_RATE_LIMIT] = _("Literal is limiting requests. Please try again later."),
 }
 
+local function newReport()
+    return {
+        highlights = { uploaded = 0, already = 0, pending = 0, failed = 0,
+                       not_linked = 0 },
+        reading = { progress_updated = 0, status_updated = 0, finished = {},
+                    failed = 0, no_scale = 0, considered = 0 },
+        to_choose = 0,
+    }
+end
+
 function LiteralSync:formatReport(report)
+    local h, r = report.highlights, report.reading
     local title = _("Synchronization complete")
     if report.stopped == Sync.STOP_CANCELLED then
         title = _("Synchronization cancelled")
@@ -426,21 +810,39 @@ function LiteralSync:formatReport(report)
     local lines = {
         title,
         "",
-        T(_("Uploaded: %1"), report.uploaded),
-        T(_("Already synchronized: %1"), report.already),
-        T(_("Pending: %1"), report.pending),
-        T(_("Failed: %1"), report.failed),
+        T(_("Uploaded: %1"), h.uploaded),
+        T(_("Already synchronized: %1"), h.already),
+        T(_("Pending: %1"), h.pending),
+        T(_("Failed: %1"), h.failed),
     }
+    if r.progress_updated > 0 or r.status_updated > 0 then
+        table.insert(lines, T(_("Reading progress updated: %1"),
+                              r.progress_updated))
+        table.insert(lines, T(_("Reading status updated: %1"),
+                              r.status_updated))
+    end
     local notes = {}
     if STOP_MESSAGES[report.stopped] then
         table.insert(notes, STOP_MESSAGES[report.stopped])
     end
-    if report.not_linked > 0 then
-        table.insert(notes, T(_("Books not linked yet: %1. Open each one and use Link this book."),
-                              report.not_linked))
+    if #r.finished > 0 then
+        table.insert(notes, T(_("Marked as finished: %1"),
+                              table.concat(r.finished, ", ")))
     end
-    if report.failed > 0 then
-        table.insert(notes, _("Failed highlights are retried on the next sync."))
+    if h.not_linked > 0 then
+        table.insert(notes, T(_("Books not linked yet: %1. Open each one and use Link this book."),
+                              h.not_linked))
+    end
+    if report.to_choose > 0 then
+        table.insert(notes, T(_("Books with several matching editions: %1. Open each one and use Link this book."),
+                              report.to_choose))
+    end
+    if h.failed > 0 or r.failed > 0 then
+        table.insert(notes, _("Failed items are retried on the next sync."))
+    end
+    if r.no_scale > 0 then
+        table.insert(notes, T(_("Progress not sent for %1 book(s): Literal has no page count for that edition."),
+                              r.no_scale))
     end
     if self.auth:getState() == Auth.STATE_EXPIRING then
         table.insert(notes, T(_("Your Literal session expires on %1. Sign in again soon."),
@@ -453,50 +855,362 @@ function LiteralSync:formatReport(report)
     return table.concat(lines, "\n")
 end
 
---- Runs the engine with progress and cancel (tap the message to cancel).
---- Saves the result of a sync (manual or automatic).
-function LiteralSync:recordSync(report, automatic)
+--- Saves the result of a sync (manual or automatic). Shared state only.
+local function recordSync(state, report, automatic)
     if report.stopped == Sync.STOP_AUTH then
-        self.auth:markRejected()
+        state.auth:markRejected()
     end
+    local h, r = report.highlights, report.reading
     logger.info("literal: sync finished", automatic and "auto" or "manual",
-                report.uploaded, report.already, report.pending,
-                report.failed, report.stopped)
-    self.settings:saveSetting("last_sync", {
+                h.uploaded, h.already, h.pending, h.failed,
+                r.progress_updated, r.status_updated, report.stopped)
+    state.settings:saveSetting("last_sync", {
         time = os.time(),
-        uploaded = report.uploaded,
-        already = report.already,
-        pending = report.pending,
-        failed = report.failed,
+        uploaded = h.uploaded,
+        already = h.already,
+        pending = h.pending,
+        failed = h.failed,
+        progress = r.progress_updated,
+        status = r.status_updated,
         stopped = report.stopped,
         automatic = automatic or nil,
     })
-    self.settings:flush()
+    state.settings:flush()
 end
 
-function LiteralSync:runSync(books)
+-- ── What needs syncing (decided locally, no network) ───────────────────
+
+--[[--
+Collects the work of a sync. `scope` "book" only looks at the given snapshot
+(closing, periodic, reset); "all" also reads every book in the history.
+@treturn table `{ highlight_books, reading_entries, to_link }`
+]]
+local function collectWork(state, snapshot, scope)
+    local ledger = state.ledger
+    local opts = readingOptionsOf(state.settings)
+    local now = os.time()
+    local work = { highlight_books = {}, reading_entries = {}, to_link = {},
+                   unlinked = { books = 0, pending = 0 } }
+
+    local books, seen = {}, {}
+    if snapshot then
+        table.insert(books, snapshot)
+        seen[snapshot.info.file] = true
+    end
+    if scope == "all" then
+        for __, entry in ipairs(ReadHistory.hist) do
+            local file = entry.file
+            if not entry.dim and not seen[file]
+                    and BookList.hasBookBeenOpened(file) then
+                seen[file] = true
+                local book = readSidecar(file)
+                if book then
+                    table.insert(books, book)
+                end
+            end
+        end
+    end
+    local by_key = {}
+    for __, book in ipairs(books) do
+        by_key[book.info.key] = book
+        local link = ledger:getLink(book.info.key)
+        local pending = #ledger:pendingOf(Annotations.uniqueByQuote(book.items))
+        if link and pending > 0 then
+            table.insert(work.highlight_books, {
+                info = book.info, items = book.items, link = link })
+        elseif not link and pending > 0 then
+            -- Only reported: nothing can be sent before the book is linked.
+            work.unlinked.books = work.unlinked.books + 1
+            work.unlinked.pending = work.unlinked.pending + pending
+        end
+    end
+
+    local refreshed = false
+    for __, item in ipairs(ledger:readingRecords()) do
+        local record = item.record
+        local book = by_key[item.key]
+        if book and Reading.refresh(record, book.status, now) then
+            refreshed = true
+        end
+        if record.active and (scope == "all" or book) then
+            local link = ledger:getLink(item.key)
+            if link then
+                if Reading.needsSync(record, opts) then
+                    table.insert(work.reading_entries,
+                                 { key = item.key, record = record,
+                                   link = link })
+                end
+            elseif Reading.isStarted(record)
+                    and (opts.progress_sync or opts.status_sync)
+                    and (not record.link_checked_at
+                         or now - record.link_checked_at
+                            >= LINK_RETRY_SECONDS) then
+                local info = book and book.info
+                if not info and record.file then
+                    local sidecar = readSidecar(record.file)
+                    info = sidecar and sidecar.info
+                end
+                if info then
+                    table.insert(work.to_link, { key = item.key,
+                        record = record, info = info })
+                end
+            end
+        end
+    end
+    if refreshed then
+        ledger:flush()
+    end
+    return work
+end
+
+local function hasWork(work)
+    return #work.highlight_books > 0 or #work.reading_entries > 0
+        or #work.to_link > 0
+end
+
+--[[--
+Runs a whole sync: unattended linking, highlights, reading progress and
+status. Used by the background job and by the manual sync (`api` decides
+whether waits block or yield). Never shows dialogs.
+]]
+local function runWork(state, api, work, sleep, progress)
+    local opts = readingOptionsOf(state.settings)
+    local report = newReport()
+    -- 1. Link books started since the last run, only when unambiguous.
+    for __, item in ipairs(work.to_link) do
+        local result = {}
+        Books.resolve{
+            api = api, ledger = state.ledger, info = item.info,
+            now = os.time, unattended = true,
+            done = function(link, err, reason)
+                result.link, result.err, result.reason = link, err, reason
+            end,
+        }
+        if result.err then
+            if result.err.kind == Api.ERR_AUTH then
+                report.stopped = Sync.STOP_AUTH
+            elseif result.err.kind == Api.ERR_RATE_LIMIT then
+                report.stopped = Sync.STOP_RATE_LIMIT
+            else
+                report.stopped = Sync.STOP_CONNECTION
+            end
+            return report
+        end
+        item.record.link_checked_at = os.time()
+        if result.link then
+            item.record.needs_choice = nil
+            if Reading.needsSync(item.record, opts) then
+                table.insert(work.reading_entries, { key = item.key,
+                    record = item.record, link = result.link })
+            end
+        elseif result.reason == "ambiguous" then
+            item.record.needs_choice = true
+            report.to_choose = report.to_choose + 1
+        end
+        state.ledger:flush()
+    end
+
+    -- 2. Highlights (the 1.0 engine, unchanged).
+    if #work.highlight_books > 0 then
+        local sync = Sync:new{
+            api = api,
+            ledger = state.ledger,
+            handle = state.auth:getHandle(),
+            export_notes = state.settings:isTrue("export_notes"),
+            now = os.time,
+            sleep = sleep,
+            progress = progress and progress.highlights,
+        }
+        local h = sync:run(work.highlight_books)
+        report.highlights = h
+        if work.unlinked then
+            h.not_linked = h.not_linked + work.unlinked.books
+            h.pending = h.pending + work.unlinked.pending
+        end
+        if h.stopped then
+            report.stopped = h.stopped
+            return report
+        end
+    end
+
+    if #work.highlight_books == 0 and work.unlinked then
+        report.highlights.not_linked = work.unlinked.books
+        report.highlights.pending = work.unlinked.pending
+    end
+
+    -- 3. Reading progress and status.
+    if #work.reading_entries > 0 then
+        local reading_sync = ReadingSync:new{
+            api = api,
+            ledger = state.ledger,
+            opts = opts,
+            now = os.time,
+            units = {
+                get = function()
+                    return state.settings:readSetting("percent_unit")
+                end,
+                set = function(value)
+                    state.settings:saveSetting("percent_unit", value)
+                    state.settings:flush()
+                end,
+            },
+            progress = progress and progress.reading,
+        }
+        local r = reading_sync:run(work.reading_entries)
+        report.reading = r
+        report.stopped = r.stopped
+    end
+    return report
+end
+
+local function notifyResult(report)
+    local parts = {}
+    if report.stopped == Sync.STOP_AUTH then
+        table.insert(parts, _("sign in again in Settings → Account"))
+    end
+    if report.highlights.uploaded > 0 then
+        table.insert(parts, T(_("%1 highlights uploaded"),
+                              report.highlights.uploaded))
+    end
+    for __, title in ipairs(report.reading.finished) do
+        table.insert(parts, T(_("%1 marked as finished"), title))
+    end
+    if #parts > 0 then
+        Notification:notify(T(_("Literal Sync: %1."),
+                              table.concat(parts, " · ")),
+                            Notification.SOURCE_ALWAYS_SHOW)
+    end
+end
+
+--[[--
+Starts a background sync. Never shows dialogs and never turns Wi-Fi on,
+except on book close with "Enable Wi-Fi automatically" (then KOReader's
+own Wi-Fi settings decide how, and what happens afterwards).
+@tparam string trigger "close" | "periodic" | "online" | "reset"
+@tparam table|nil snapshot the open/closing book (LiteralSync:snapshotCurrent)
+@treturn bool true when a sync was started or queued
+]]
+function LiteralSync.startBackground(trigger, snapshot)
+    local state = shared
+    if not state or not state.auth:isUsable() then
+        return false
+    end
+    if state.sync_running then
+        state.rerun = true
+        return true
+    end
+    local scope = trigger == "online" and "all" or "book"
+    local work = collectWork(state, snapshot, scope)
+    if not hasWork(work) then
+        return false
+    end
+    local turned_on = false
+    local function start()
+        if state.sync_running then
+            state.rerun = true
+            return
+        end
+        state.sync_running = true
+        local api = Api:new{
+            transport = transport,
+            json = JSON,
+            clock = monotonicSeconds,
+            token = state.auth:getToken(),
+        }
+        local report
+        Background.start(function(sleep)
+            api.sleep = sleep
+            report = runWork(state, api, work, sleep)
+        end, function(seconds, step)
+            UIManager:scheduleIn(seconds, step)
+        end, function(ok, err)
+            state.sync_running = false
+            if not ok then
+                logger.warn("literal: background sync error:", err)
+            else
+                recordSync(state, report, true)
+                notifyResult(report)
+            end
+            if turned_on then
+                NetworkMgr:afterWifiAction()
+            end
+            if state.rerun then
+                state.rerun = false
+                UIManager:scheduleIn(2, function()
+                    if NetworkMgr:isConnected() then
+                        LiteralSync.startBackground("online", nil)
+                    end
+                end)
+            end
+        end)
+    end
+    if NetworkMgr:isConnected() then
+        start()
+        return true
+    end
+    if trigger == "close" and optionOf(state.settings, "auto_wifi") then
+        turned_on = true
+        NetworkMgr:beforeWifiAction(start)
+        return true
+    end
+    -- Offline: everything stays pending until a connection is available.
+    return false
+end
+
+--- KOReader broadcasts this event each time Wi-Fi connects.
+function LiteralSync:onNetworkConnected()
+    if not self:option("sync_when_online") then
+        return
+    end
+    if self.online_task then
+        UIManager:unschedule(self.online_task)
+    end
+    self.online_task = function()
+        self.online_task = nil
+        local last = self.settings:readSetting("last_online_sync")
+        local now = os.time()
+        if last and now >= last and now - last < ONLINE_MIN_INTERVAL_SECONDS then
+            return
+        end
+        if not NetworkMgr:isConnected() then
+            return
+        end
+        self.settings:saveSetting("last_online_sync", now)
+        self.settings:flush()
+        self:persistReading()
+        LiteralSync.startBackground("online",
+            self:isReader() and self:snapshotCurrent() or nil)
+        if self.tracker and self.tracker.record.needs_choice then
+            self:scheduleEditionChoice()
+        end
+    end
+    UIManager:scheduleIn(ONLINE_DELAY_SECONDS, self.online_task)
+end
+
+-- ── Manual synchronisation ─────────────────────────────────────────────
+
+--- Runs a sync in the foreground with progress and cancel (tap to cancel).
+function LiteralSync:runSync(work)
     if self.shared.sync_running then
         Ui.info(_("A sync is already running. Please wait a moment."))
         return
     end
     self.shared.sync_running = true
     Trapper:wrap(function()
-        local sync = Sync:new{
-            api = self.api,
-            ledger = self.ledger,
-            handle = self.auth:getHandle(),
-            export_notes = self:exportNotes(),
-            now = os.time,
-            sleep = blockingSleep,
-            progress = function(title, index, total)
+        local progress = {
+            highlights = function(title, index, total)
                 if index then
                     return Trapper:info(T(_("Uploading to Literal…\n\n%1\n%2 of %3\n\nTap to cancel."),
                                           title, index, total))
                 end
                 return Trapper:info(T(_("Checking Literal…\n\n%1\n\nTap to cancel."), title))
             end,
+            reading = function(title)
+                return Trapper:info(T(_("Updating reading progress…\n\n%1\n\nTap to cancel."), title))
+            end,
         }
-        local ok, report = pcall(sync.run, sync, books)
+        local ok, report = pcall(runWork, self.shared, self.api, work,
+                                 blockingSleep, progress)
         self.shared.sync_running = false
         Trapper:clear()
         if not ok then
@@ -504,168 +1218,70 @@ function LiteralSync:runSync(books)
             Ui.info(_("Unexpected error during the sync. Nothing was marked as synchronized without Literal's confirmation."))
             return
         end
-        self:recordSync(report, false)
+        recordSync(self.shared, report, false)
         Ui.info(self:formatReport(report))
     end)
 end
 
+--- Highlights and reading of the open book; links it first if needed.
 function LiteralSync:syncCurrentBook()
     local info, items = self:currentBook()
     if not info or not self:requireSession() then
         return
     end
-    if #items == 0 then
-        Ui.info(_("This book has no highlights to sync."))
-        return
-    end
+    self:persistReading()
     NetworkMgr:runWhenOnline(function()
+        local function run(link)
+            local work = { highlight_books = {}, reading_entries = {},
+                           to_link = {} }
+            if #items > 0 then
+                table.insert(work.highlight_books,
+                             { info = info, items = items, link = link })
+            end
+            local record = self.ledger:getReading(info.key)
+            if record and record.active
+                    and Reading.needsSync(record, self:readingOptions()) then
+                table.insert(work.reading_entries,
+                             { key = info.key, record = record, link = link })
+            end
+            if not hasWork(work) then
+                Ui.info(_("This book is up to date on Literal."))
+                return
+            end
+            self:runSync(work)
+        end
         local link = self.ledger:getLink(info.key)
         if link then
-            return self:runSync({ { info = info, items = items, link = link } })
+            return run(link)
         end
-        self:resolveBook(info, false, function(new_link)
-            self:runSync({ { info = info, items = items, link = new_link } })
-        end)
+        self:resolveBook(info, false, run)
     end)
 end
 
-function LiteralSync:syncAllBooks()
+--- Everything: highlights of all books in history, reading of every book.
+function LiteralSync:syncNow()
     if not self:requireSession() then
         return
     end
+    self:persistReading()
     local idle = Ui.busy(_("Reading highlights…"))
-    local books = {}
-    for __, book in ipairs(self:collectBooks()) do
-        if #book.items > 0 then
-            book.link = self.ledger:getLink(book.info.key)
-            table.insert(books, book)
-        end
-    end
+    local work = collectWork(self.shared,
+        self:isReader() and self:snapshotCurrent() or nil, "all")
+    local not_linked = work.unlinked.books
     idle()
-    if #books == 0 then
-        Ui.info(_("No highlights to sync."))
+    if not hasWork(work) then
+        local message = _("Everything is up to date on Literal.")
+        if not_linked > 0 then
+            message = message .. "\n\n"
+                .. T(_("Books not linked yet: %1. Open each one and use Link this book."),
+                     not_linked)
+        end
+        Ui.info(message)
         return
     end
     NetworkMgr:runWhenOnline(function()
-        self:runSync(books)
+        self:runSync(work)
     end)
-end
-
--- ── Automatic sync when Wi-Fi connects ─────────────────────────────────
-
-function LiteralSync:autoSyncEnabled()
-    return self.settings:isTrue("auto_sync_on_wifi")
-end
-
-function LiteralSync:toggleAutoSync()
-    if self:autoSyncEnabled() then
-        self.settings:makeFalse("auto_sync_on_wifi")
-    else
-        self.settings:makeTrue("auto_sync_on_wifi")
-    end
-    self.settings:flush()
-end
-
---- KOReader broadcasts this event each time Wi-Fi connects.
-function LiteralSync:onNetworkConnected()
-    if not self:autoSyncEnabled() then
-        return
-    end
-    if self.auto_sync_task then
-        UIManager:unschedule(self.auto_sync_task)
-    end
-    self.auto_sync_task = function()
-        self.auto_sync_task = nil
-        self:autoSync()
-    end
-    UIManager:scheduleIn(AUTO_SYNC_DELAY_SECONDS, self.auto_sync_task)
-end
-
--- Linked books with highlights; unlinked books wait for a manual link.
-function LiteralSync:collectLinkedBooks()
-    local books = {}
-    for __, book in ipairs(self:collectBooks()) do
-        local link = self.ledger:getLink(book.info.key)
-        if link and #book.items > 0 then
-            book.link = link
-            table.insert(books, book)
-        end
-    end
-    return books
-end
-
-local function hasPending(ledger, books)
-    for __, book in ipairs(books) do
-        local pending = ledger:pendingOf(Annotations.uniqueByQuote(book.items))
-        if #pending > 0 then
-            return true
-        end
-    end
-    return false
-end
-
---[[--
-Background sync of linked books, started by `onNetworkConnected`.
-Never turns Wi-Fi on, never shows dialogs, never links books. Requests are
-paced through UIManager timers so KOReader stays usable meanwhile. Shows a
-short notification only when something was uploaded or needs attention.
-]]
-function LiteralSync:autoSync()
-    local state = self.shared
-    if state.sync_running or not self:autoSyncEnabled()
-            or not self.auth:isUsable() or not NetworkMgr:isConnected() then
-        return false
-    end
-    local last = self.settings:readSetting("last_auto_sync")
-    local now = os.time()
-    if last and now >= last and now - last < AUTO_SYNC_MIN_INTERVAL_SECONDS then
-        return false
-    end
-    local books = self:collectLinkedBooks()
-    if not hasPending(self.ledger, books) then
-        return false
-    end
-    state.sync_running = true
-    self.settings:saveSetting("last_auto_sync", now)
-    self.settings:flush()
-    local api = Api:new{
-        transport = transport,
-        json = JSON,
-        clock = monotonicSeconds,
-        token = self.auth:getToken(),
-    }
-    local report
-    Background.start(function(sleep)
-        api.sleep = sleep
-        local sync = Sync:new{
-            api = api,
-            ledger = self.ledger,
-            handle = self.auth:getHandle(),
-            export_notes = self:exportNotes(),
-            now = os.time,
-            sleep = sleep,
-        }
-        report = sync:run(books)
-    end, function(seconds, step)
-        UIManager:scheduleIn(seconds, step)
-    end, function(ok, err)
-        state.sync_running = false
-        if not ok then
-            logger.warn("literal: auto sync error:", err)
-            return
-        end
-        self:recordSync(report, true)
-        local text
-        if report.stopped == Sync.STOP_AUTH then
-            text = _("Literal Sync: sign in again in Settings → Account.")
-        elseif report.uploaded > 0 then
-            text = T(_("Literal Sync: %1 highlights uploaded."), report.uploaded)
-        end
-        if text then
-            Notification:notify(text, Notification.SOURCE_ALWAYS_SHOW)
-        end
-    end)
-    return true
 end
 
 function LiteralSync:getLastSyncText()
@@ -673,7 +1289,7 @@ function LiteralSync:getLastSyncText()
     if not last then
         return _("Last sync: never")
     end
-    local suffix = T(_("%1 uploaded"), last.uploaded)
+    local suffix = T(_("%1 uploaded"), last.uploaded or 0)
     if last.stopped == Sync.STOP_CANCELLED then
         suffix = _("cancelled")
     elseif last.stopped then
@@ -703,7 +1319,7 @@ function LiteralSync:toggleExportNotes(touchmenu_instance)
     })
 end
 
--- ── Lists ───────────────────────────────────────────────────────────────
+-- ── Lists ──────────────────────────────────────────────────────────────
 
 function LiteralSync:showPending()
     local idle = Ui.busy(_("Reading highlights…"))
@@ -733,25 +1349,22 @@ end
 function LiteralSync:showAbout()
     Ui.info(T(_([[Literal Sync %1
 
-Sends your KOReader highlights to your Literal account.
+Sends your KOReader highlights, reading progress and reading status to your Literal account.
 
 · Highlights synced to Literal are public on your profile.
 · Personal notes are only sent if you enable it.
 · Deleting a highlight here never deletes it from Literal.
-· Wi-Fi is only turned on when you start an action.
-· Sync when Wi-Fi connects (off by default) only uses a
-  connection that is already on, and only for linked books.
+· Progress is the furthest point you have read. Going back to an earlier page never lowers it.
+· Wi-Fi is only turned on by an action you start, or on book close if you enable it.
 
-Sync this book: uploads the open book's new highlights.
-Sync all books: every book in KOReader's history.
+Sync now: everything pending, for all books.
 A highlight is never published twice.
 
-Tip: assign "Literal Sync: sync this book" to a gesture
-in Settings → Taps and gestures.]]),
+Tip: assign "Literal Sync: sync now" to a gesture in Settings → Taps and gestures.]]),
               VERSION))
 end
 
--- ── Menu ────────────────────────────────────────────────────────────────
+-- ── Menu ───────────────────────────────────────────────────────────────
 
 function LiteralSync:getAccountMenu()
     return {
@@ -797,22 +1410,74 @@ function LiteralSync:getAccountMenu()
     }
 end
 
+function LiteralSync:optionItem(key, text, help_text, extra)
+    local item = {
+        text = text,
+        help_text = help_text,
+        checked_func = function() return self:option(key) end,
+        callback = function() self:toggleOption(key) end,
+    }
+    for k, v in pairs(extra or {}) do
+        item[k] = v
+    end
+    return item
+end
+
+function LiteralSync:getSettingsMenu()
+    local function statusOn() return self:option("status_sync") end
+    return {
+        self:getAccountMenu(),
+        {
+            text = _("Export personal notes"),
+            help_text = _("Off by default. When on, notes attached to new highlights are sent too, and are public on Literal."),
+            checked_func = function()
+                return self:exportNotes()
+            end,
+            callback = function(touchmenu_instance)
+                self:toggleExportNotes(touchmenu_instance)
+            end,
+            separator = true,
+        },
+        self:optionItem("progress_sync", _("Automatic progress sync"),
+            _("Sends how far you have read in linked books, as a percentage (or as pages of the linked edition when Literal already tracks that book in pages).")),
+        self:optionItem("status_sync", _("Sync reading status"),
+            _("Keeps Reading / Finished on Literal in step with your reading.")),
+        self:optionItem("mark_reading", _("Mark started books as reading"),
+            _("A book counts as started once you have read 1 % of it. Books that are only in your library are never touched."),
+            { enabled_func = statusOn }),
+        self:optionItem("mark_finished", _("Mark finished books automatically"),
+            _("When you mark a book as finished in KOReader, or read up to its last page."),
+            { enabled_func = statusOn }),
+        self:optionItem("never_decrease", _("Never decrease progress"),
+            _("Literal keeps the furthest point you have read. Going back to an earlier chapter or highlight does not lower it. Use Reset reading progress to start again."),
+            { separator = true }),
+        self:optionItem("sync_on_close", _("Sync on book close"),
+            _("Syncs the book when you close it or go back to Home, if a connection is available.")),
+        self:optionItem("sync_when_online", _("Sync when connection is available"),
+            _("Each time Wi-Fi connects, everything pending is sent in the background. While reading, progress is also checked every 15 minutes when already connected.")),
+        self:optionItem("auto_wifi", _("Enable Wi-Fi automatically"),
+            _("Off by default. When on, closing a book with something to sync turns Wi-Fi on, following KOReader's Wi-Fi settings (it may ask first, and turns Wi-Fi off afterwards if KOReader is set to). Never used for periodic syncs.")),
+    }
+end
+
 function LiteralSync:addToMainMenu(menu_items)
+    local function inReader() return self:isReader() end
+    local function tracking() return self.tracker ~= nil end
     menu_items[MENU_ID] = {
         text = _("Literal Sync"),
         sorting_hint = "tools",
         sub_item_table = {
             {
-                text = _("Sync this book"),
-                enabled_func = function() return self:isReader() end,
+                text = _("Sync now"),
                 callback = function()
-                    self:syncCurrentBook()
+                    self:syncNow()
                 end,
             },
             {
-                text = _("Sync all books"),
+                text = _("Sync this book"),
+                enabled_func = inReader,
                 callback = function()
-                    self:syncAllBooks()
+                    self:syncCurrentBook()
                 end,
                 separator = true,
             },
@@ -825,11 +1490,30 @@ function LiteralSync:addToMainMenu(menu_items)
                     end
                     return _("Link this book")
                 end,
-                enabled_func = function() return self:isReader() end,
+                enabled_func = inReader,
                 keep_menu_open = true,
                 callback = function(touchmenu_instance)
                     self:linkCurrentBook(touchmenu_instance)
                 end,
+            },
+            {
+                text_func = function()
+                    return self:getReadingText()
+                end,
+                enabled_func = tracking,
+                keep_menu_open = true,
+                callback = function()
+                    self:showReadingDetails()
+                end,
+            },
+            {
+                text = _("Reset reading progress"),
+                enabled_func = tracking,
+                keep_menu_open = true,
+                callback = function(touchmenu_instance)
+                    self:resetReadingProgress(touchmenu_instance)
+                end,
+                separator = true,
             },
             {
                 text = _("Pending highlights"),
@@ -854,29 +1538,7 @@ function LiteralSync:addToMainMenu(menu_items)
             },
             {
                 text = _("Settings"),
-                sub_item_table = {
-                    self:getAccountMenu(),
-                    {
-                        text = _("Export personal notes"),
-                        help_text = _("Off by default. When on, notes attached to new highlights are sent too, and are public on Literal."),
-                        checked_func = function()
-                            return self:exportNotes()
-                        end,
-                        callback = function(touchmenu_instance)
-                            self:toggleExportNotes(touchmenu_instance)
-                        end,
-                    },
-                    {
-                        text = _("Sync when Wi-Fi connects"),
-                        help_text = _("Off by default. When on, each time Wi-Fi connects the new highlights of linked books are uploaded in the background. Wi-Fi is never turned on for this, and at most one automatic sync runs every 15 minutes."),
-                        checked_func = function()
-                            return self:autoSyncEnabled()
-                        end,
-                        callback = function()
-                            self:toggleAutoSync()
-                        end,
-                    },
-                },
+                sub_item_table = self:getSettingsMenu(),
             },
             {
                 text = _("About"),
