@@ -11,7 +11,7 @@ Resolution order (docs/02-architecture.md, section 5):
 local Text = require("literal/text")
 
 local Books = {
-    MAX_CANDIDATES = 8,
+    MAX_CANDIDATES = 20,  -- every result of a search (the list pages)
 }
 
 local function digitsOf(s)
