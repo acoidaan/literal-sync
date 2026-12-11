@@ -9,6 +9,7 @@
 #   sh literal-sync-kindle.sh install PACKAGE
 #   sh literal-sync-kindle.sh backups
 #   sh literal-sync-kindle.sh restore [BACKUP] [--data]
+#   sh literal-sync-kindle.sh log [LINES]
 #
 # PACKAGE is literal.koplugin-X.Y.Z.tar.gz, .zip, or either of them encoded
 # as .b64 text. If a SHA256SUMS file sits next to it, it is checked.
@@ -421,14 +422,27 @@ cmd_restore() {
     say "Now restart KOReader: top menu > Exit > Restart KOReader."
 }
 
+# The plugin's lines from KOReader's log: what Literal answered when a sync
+# failed (operation, error kind, HTTP status, message). The plugin never
+# logs passwords, tokens or request bodies.
+cmd_log() {
+    lines="${1:-40}"
+    log="$KO/crash.log"
+    [ -f "$log" ] || die "$log not found (KOReader writes it while running)."
+    say "Installed plugin: $(version_of "$DEST")"
+    say "Last $lines Literal Sync lines of $log:"
+    grep -a 'literal' "$log" | tail -n "$lines"
+}
+
 case "$1" in
     check) cmd_check ;;
+    log) shift; cmd_log "$@" ;;
     fetch) shift; cmd_fetch "$@" ;;
     install) shift; cmd_install "$@" ;;
     backups) cmd_backups ;;
     restore) shift; cmd_restore "$@" ;;
     *)
-        say "usage: sh $0 check | fetch URL... | install PACKAGE | backups | restore [BACKUP] [--data]"
+        say "usage: sh $0 check | fetch URL... | install PACKAGE | backups | restore [BACKUP] [--data] | log [LINES]"
         exit 2
         ;;
 esac

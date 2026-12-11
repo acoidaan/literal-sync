@@ -14,6 +14,7 @@ never touched.
 | `fetch URL...` | Downloads files with `curl`, or with `wget` if there is no curl. |
 | `install PACKAGE` | Installs a `.tar.gz`, a `.zip`, or either one as base64 text (`.b64`), with a backup first. |
 | `backups` | Lists the backups. |
+| `log [LINES]` | Shows the plugin's lines from KOReader's log (`crash.log`): what Literal answered when a sync failed. No passwords, tokens or request bodies are ever logged. |
 | `restore [BACKUP] [--data]` | Puts a backup back. With no name it uses the backup from the last install. |
 
 ## Release files
@@ -36,9 +37,9 @@ Use this method when the files are attached to a GitHub release. Replace
 
 ```sh
 mkdir -p /mnt/us/literal-sync-install && cd /mnt/us/literal-sync-install
-U=https://github.com/OWNER/REPO/releases/download/v1.1.1
-curl -fL -o literal-sync-kindle.sh "$U/literal-sync-kindle.sh" && curl -fL -o SHA256SUMS "$U/SHA256SUMS" && curl -fL -o literal.koplugin-1.1.1.tar.gz "$U/literal.koplugin-1.1.1.tar.gz"
-sh literal-sync-kindle.sh install literal.koplugin-1.1.1.tar.gz
+U=https://github.com/OWNER/REPO/releases/download/v1.1.2
+curl -fL -o literal-sync-kindle.sh "$U/literal-sync-kindle.sh" && curl -fL -o SHA256SUMS "$U/SHA256SUMS" && curl -fL -o literal.koplugin-1.1.2.tar.gz "$U/literal.koplugin-1.1.2.tar.gz"
+sh literal-sync-kindle.sh install literal.koplugin-1.1.2.tar.gz
 ```
 
 ## Method B: paste, with no download on the Kindle

@@ -54,10 +54,20 @@ local function stopFor(err)
     return Sync.STOP_CONNECTION
 end
 
--- Network, server, auth and rate-limit errors stop the run; the values stay
--- pending and are sent next time. Other GraphQL errors only affect a book.
+-- Only errors that would hit every book stop the run: no connection, the
+-- session, the rate limit. Anything else Literal answers about one book
+-- (GraphQL errors, other HTTP statuses, an unexpected body, a server error
+-- on that book) is a failure of that book: recorded with its message,
+-- retried later, and the other books go on.
 local function stops(err)
-    return err.kind ~= Api.ERR_GRAPHQL
+    return err.kind == Api.ERR_NETWORK or err.kind == Api.ERR_AUTH
+        or err.kind == Api.ERR_RATE_LIMIT
+end
+
+-- Errors of the requests made once per run (all progress records, all
+-- shelf states): a server error there is not about one book, so it stops.
+local function stopsRun(err)
+    return stops(err) or err.kind == Api.ERR_SERVER
 end
 
 --- Percent unit: the remembered value, else "Percent" (accepted by the
@@ -114,19 +124,32 @@ function ReadingSync:_fail(entry, err)
     local record = entry.record
     record.failures = (record.failures or 0) + 1
     record.failed_signature = Reading.signature(record, self.opts)
-    record.last_error = err.message
+    record.last_error = Api.describe(err)
+end
+
+-- Literal refused a request every book needs (without the remote state,
+-- nothing is sent: a value on Literal could be lowered by mistake).
+function ReadingSync:_failAll(todo, err, report)
+    for __, entry in ipairs(todo) do
+        self:_fail(entry, err)
+    end
+    report.failed = report.failed + #todo
+    report.error = err
+    self.ledger:flush()
+    return report
 end
 
 --[[--
 Executes one plan. Order: Reading → progress → Finished, so a finished book
 ends up Finished with a full bar.
-@treturn table|nil error that stops the whole run
+@treturn table|nil error
+@treturn string|nil the step that failed: "status" or "progress"
 ]]
 function ReadingSync:_apply(entry, plan, report)
     local book_id = entry.link.literal_id
     if plan.status_before then
         local ok, err = self.api:updateReadingState(book_id, plan.status_before)
-        if not ok then return err end
+        if not ok then return err, "status" end
         report.status_updated = report.status_updated + 1
     end
     if plan.progress then
@@ -135,12 +158,12 @@ function ReadingSync:_apply(entry, plan, report)
             book_id = book_id, unit = p.unit, capacity = p.capacity,
             progress = p.progress, progress_id = p.progress_id,
         }
-        if not ok then return err end
+        if not ok then return err, "progress" end
         report.progress_updated = report.progress_updated + 1
     end
     if plan.status_after then
         local ok, err = self.api:updateReadingState(book_id, plan.status_after)
-        if not ok then return err end
+        if not ok then return err, "status" end
         report.status_updated = report.status_updated + 1
         if plan.status_after == Reading.STATUS_FINISHED then
             table.insert(report.finished, entry.record.title or "?")
@@ -170,19 +193,25 @@ function ReadingSync:_syncOne(entry, ctx, report)
         plan = Reading.plan(record, ctx)
     end
 
-    local err = self:_apply(entry, plan, report)
-    if err and tentative and Api.isUnitError(err) then
-        -- No percentage unit on Literal: remember it and use pages.
-        self.units.set(false)
-        ctx.percent_unit = nil
+    local err, step = self:_apply(entry, plan, report)
+    if err and tentative and step == "progress" and not stops(err) then
+        -- The first progress in percent was refused. A refused unit is
+        -- remembered; any other refusal only uses pages this time.
+        if Api.isUnitError(err) then
+            self.units.set(false)
+        end
         local pages, page_err = self:_pageCount(entry.link)
         if page_err then return page_err end
-        ctx.page_count = pages
-        plan = Reading.plan(record, ctx)
-        -- Status changes before the failed progress already applied: skip
-        -- re-sending them (absolute values, but no need for the request).
-        plan.status_before = nil
-        err = self:_apply(entry, plan, report)
+        if pages or Api.isUnitError(err) then
+            ctx.percent_unit = nil
+            ctx.page_count = pages
+            plan = Reading.plan(record, ctx)
+            -- Status changes before the failed progress already applied:
+            -- skip re-sending them.
+            plan.status_before = nil
+            err = self:_apply(entry, plan, report)
+        end
+        -- Otherwise there is nothing else to try: the error is kept.
     elseif not err and tentative and plan.progress then
         self.units.set(ctx.percent_unit)
     end
@@ -193,6 +222,7 @@ function ReadingSync:_syncOne(entry, ctx, report)
         end
         self:_fail(entry, err)
         report.failed = report.failed + 1
+        report.error = err
         self.ledger:flush()
         return nil
     end
@@ -210,7 +240,8 @@ end
 @tparam table entries `{ { key, record, link } }`; entries without link
   are ignored (they are linked by the caller first).
 @treturn table report `{ progress_updated, status_updated, finished,
-  failed, no_scale, kept_ahead, considered, stopped, error }`
+  failed, no_scale, kept_ahead, considered, stopped, error }`; `error` is
+  the error that stopped the run, or the last one that failed a book
 ]]
 function ReadingSync:run(entries)
     local report = { progress_updated = 0, status_updated = 0, finished = {},
@@ -246,7 +277,10 @@ function ReadingSync:run(entries)
         end
         local list, err = self.api:readingProgresses(ids, true)
         if not list then
-            return stop(err)
+            if stopsRun(err) then
+                return stop(err)
+            end
+            return self:_failAll(todo, err, report)
         end
         for __, item in ipairs(list) do
             if type(item) == "table" and item.bookId
@@ -260,7 +294,10 @@ function ReadingSync:run(entries)
     if self.opts.status_sync then
         local map, err = self.api:readingStates()
         if not map then
-            return stop(err)
+            if stopsRun(err) then
+                return stop(err)
+            end
+            return self:_failAll(todo, err, report)
         end
         states = map
     end

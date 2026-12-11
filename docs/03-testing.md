@@ -6,7 +6,7 @@ anything about the Kindle.
 ## 1. Simulated (automated, no network, no device)
 
 `busted` on LuaJIT 2.1 with simulated KOReader modules and a simulated
-Literal. **187 tests, all passing** (1.1.1).
+Literal. **198 tests, all passing** (1.1.2).
 
 | Spec | Tests | What it proves |
 |---|---|---|
@@ -95,4 +95,5 @@ LuaJIT bytecode compile of every file. 0 warnings, 0 errors.
 | 0.3.0 | Sync this book: existing moment adopted, not duplicated |
 | 1.0.0 | First item of Tools, Sync when Wi-Fi connects with background notification |
 | 1.1.0 | Installed over SSH with `literal-sync-kindle.sh`. Found: a book with no progress on Literal stopped with "The connection was interrupted" (fixed in 1.1.1); Literal ahead of the device was reported as "up to date" (clarified in 1.1.1) |
-| 1.1.1 | **Not yet tested on the device** |
+| 1.1.1 | Installed over SSH. The new book still showed "Synchronization stopped"; the cause was not visible on the device, so 1.1.2 shows and logs Literal's answer |
+| 1.1.2 | **Not yet tested on the device** |
